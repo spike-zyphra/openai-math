@@ -3,8 +3,9 @@
 
 Runs inside a Python environment with `maxtac` installed (e.g. a zetaproof venv).
 Builds only the modules in the shard (in small batches to respect Linux
-`vm.max_map_count`), then invokes `maxtac.records.prepare_file` concurrently
-with bounded `LeanPools`.
+`vm.max_map_count`), then extracts `ProofRecord`s directly against the local
+bootstrapped `lean/` checkout (avoiding `maxtac`'s default full-repo `lake build`
+over all 189k `OAI` files).
 
 Usage:
   python scripts/extract_shard.py \\
@@ -18,17 +19,24 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import logging
 import os
 import subprocess
 import time
 from pathlib import Path
 
 from maxtac import build
-from maxtac.lean_runtime import LeanConfig, LeanPools
 from maxtac.project import LeanProject, Repository
-from maxtac.records import prepare_file
+from maxtac.records import ProofRecord, ReplayProof
+from maxtac.repl_adapter.interaction import (
+    LeanInteractionException,
+    LeanProcess,
+    LeanRequestTimeout,
+)
+from maxtac.source import ReplayError, extract_source, replay_proof, source_header
 
 DEFAULT_REPO_URL = "https://github.com/openai/math.git"
+logger = logging.getLogger(__name__)
 
 
 def git_rev(repo_root: Path) -> str:
@@ -45,6 +53,68 @@ def build_modules(lean_dir: Path, modules: list[str], batch_size: int) -> None:
     for start in range(0, len(modules), batch_size):
         batch = modules[start : start + batch_size]
         subprocess.run(["lake", "build", *batch], cwd=lean_dir, env=env, check=True)
+
+
+async def extract_file_local(
+    path: Path,
+    *,
+    lean_dir: Path,
+    repl: Path,
+    identity: LeanProject,
+    commit: str,
+    module_name: str,
+    timeout: float,
+    replay: bool,
+) -> ProofRecord:
+    source = path.read_text()
+    relative = path.relative_to(lean_dir)
+    async with asyncio.timeout(timeout):
+        imports = await source_header(
+            source, repl=repl, project=lean_dir, timeout=min(timeout, 120.0)
+        )
+        async with LeanProcess(repl, lean_dir) as process:
+            proofs = await extract_source(
+                source,
+                repl=repl,
+                project=lean_dir,
+                module_name=module_name,
+                options={"autoImplicit": False},
+                timeout=timeout,
+                process=process,
+                verify=not replay,
+            )
+            accepted: list[ReplayProof] = []
+            for proof in proofs:
+                if replay:
+                    try:
+                        await replay_proof(
+                            source,
+                            proof,
+                            repl=repl,
+                            project=lean_dir,
+                            timeout=timeout,
+                            process=process,
+                        )
+                    except (
+                        LeanInteractionException,
+                        ReplayError,
+                        LeanRequestTimeout,
+                    ) as error:
+                        logger.warning(
+                            "Rejected %s:%s: %s", path, proof.range[0], error
+                        )
+                        continue
+                accepted.append(ReplayProof.model_validate(proof.model_dump()))
+    return ProofRecord(
+        project=identity,
+        commit=commit,
+        replayed=replay,
+        verified=True,
+        path=relative.as_posix(),
+        source=source,
+        imports=imports,
+        proofs=accepted,
+    )
 
 
 async def extract_all(
@@ -76,47 +146,36 @@ async def extract_all(
         subdirectory="lean",
         cache_get=True,
     )
-    lean_cfg = LeanConfig(
-        backend="preload",
-        workers_per_gpu=1,
-        children_per_worker=concurrency,
-        project=identity,
-    )
     repl = build.repl_path()
-    pools = LeanPools()
     sem = asyncio.Semaphore(concurrency)
     ok_count = len(done_paths)
     fail_count = 0
+    proofs_count = 0
     t0 = time.monotonic()
 
     mode = "a" if resume else "w"
     with records_path.open(mode) as rec_out, failures_path.open(mode) as fail_out:
 
         async def one(entry: dict[str, str]) -> None:
-            nonlocal ok_count, fail_count
+            nonlocal ok_count, fail_count, proofs_count
             rel_path = entry["path"]
             module_name = entry["module"]
             async with sem:
                 try:
-                    async with asyncio.timeout(timeout):
-                        record = await prepare_file(
-                            lean_dir / rel_path,
-                            package=lean_dir,
-                            identity=identity,
-                            module_name=module_name,
-                            commit=commit,
-                            project=lean_dir,
-                            repl=repl,
-                            options={"autoImplicit": False},
-                            timeout=timeout,
-                            pools=pools,
-                            lean=lean_cfg,
-                            replay=replay,
-                            allow_unproved=False,
-                        )
+                    record = await extract_file_local(
+                        lean_dir / rel_path,
+                        lean_dir=lean_dir,
+                        repl=repl,
+                        identity=identity,
+                        commit=commit,
+                        module_name=module_name,
+                        timeout=timeout,
+                        replay=replay,
+                    )
                     rec_out.write(record.model_dump_json() + "\n")
                     rec_out.flush()
                     ok_count += 1
+                    proofs_count += len(record.proofs)
                 except BaseException as exc:
                     if isinstance(exc, asyncio.CancelledError):
                         raise
@@ -133,16 +192,14 @@ async def extract_all(
                     fail_out.flush()
                     fail_count += 1
 
-        try:
-            await asyncio.gather(*(one(e) for e in pending))
-        finally:
-            await pools.aclose()
+        await asyncio.gather(*(one(e) for e in pending))
 
     elapsed = time.monotonic() - t0
     summary = {
         "total": len(entries),
         "extracted": ok_count,
         "failed": fail_count,
+        "proofs": proofs_count,
         "seconds": round(elapsed, 2),
         "commit": commit,
     }
