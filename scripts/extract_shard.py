@@ -84,14 +84,45 @@ def canonical_header(source: str) -> str:
     return "\n".join(kept) + "\n" if kept else ""
 
 
-def build_modules(lean_dir: Path, modules: list[str], batch_size: int) -> None:
-    """Compile shard modules in small `lake build` batches to avoid mmap limits."""
+def build_modules(
+    lean_dir: Path, modules: list[str], batch_size: int
+) -> dict[str, str]:
+    """Compile shard modules in small `lake build` batches to avoid mmap limits.
+
+    Returns `{module: stderr}` for any modules that fail to build so callers can
+    record build failures and still extract the remaining modules.
+    """
     env = dict(os.environ)
     env.setdefault("GLIBC_TUNABLES", "glibc.malloc.mmap_max=0:glibc.malloc.arena_max=1")
     env.setdefault("LEAN_NUM_THREADS", "1")
+    failed: dict[str, str] = {}
     for start in range(0, len(modules), batch_size):
         batch = modules[start : start + batch_size]
-        subprocess.run(["lake", "build", *batch], cwd=lean_dir, env=env, check=True)
+        proc = subprocess.run(
+            ["lake", "build", *batch],
+            cwd=lean_dir,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0:
+            continue
+        if len(batch) == 1:
+            failed[batch[0]] = (proc.stderr or proc.stdout).strip()[-1000:]
+            continue
+        for mod in batch:
+            single = subprocess.run(
+                ["lake", "build", mod],
+                cwd=lean_dir,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if single.returncode != 0:
+                failed[mod] = (single.stderr or single.stdout).strip()[-1000:]
+    return failed
 
 
 class LocalPoolCache:
@@ -250,6 +281,7 @@ async def extract_all(
     resume: bool,
     preload: bool,
     rss_hard_limit: int | None,
+    build_failures: dict[str, str] | None = None,
 ) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     records_path = out_dir / "records.jsonl"
@@ -265,7 +297,12 @@ async def extract_all(
                 done_paths.add(rec["path"])
                 proofs_count += len(rec.get("proofs", []))
 
-    pending = [e for e in entries if e["path"] not in done_paths]
+    build_failures = build_failures or {}
+    pending = [
+        e
+        for e in entries
+        if e["path"] not in done_paths and e["module"] not in build_failures
+    ]
     identity = LeanProject(
         repository=Repository(url=repo_url, revision=commit),
         subdirectory="lean",
@@ -291,6 +328,21 @@ async def extract_all(
             records_path.open(rec_mode) as rec_out,
             failures_path.open("w") as fail_out,
         ):
+            for entry in entries:
+                mod = entry["module"]
+                if mod in build_failures and entry["path"] not in done_paths:
+                    fail_out.write(
+                        json.dumps(
+                            {
+                                "path": entry["path"],
+                                "module": mod,
+                                "error": f"BuildError: {build_failures[mod]}",
+                            }
+                        )
+                        + "\n"
+                    )
+                    fail_out.flush()
+                    fail_count += 1
 
             async def one(entry: dict[str, str]) -> None:
                 nonlocal ok_count, fail_count, proofs_count
@@ -397,8 +449,9 @@ def main() -> None:
     if args.limit is not None:
         entries = entries[: args.limit]
 
+    build_failures: dict[str, str] = {}
     if not args.skip_build and entries:
-        build_modules(
+        build_failures = build_modules(
             args.lean_dir, [e["module"] for e in entries], args.build_batch_size
         )
 
@@ -424,6 +477,7 @@ def main() -> None:
             resume=args.resume,
             preload=preload,
             rss_hard_limit=rss_hard_limit,
+            build_failures=build_failures,
         )
     )
 
