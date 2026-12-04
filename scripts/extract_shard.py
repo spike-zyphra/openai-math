@@ -126,7 +126,11 @@ def build_modules(
 
 
 class LocalPoolCache:
-    """Cache local `LeanProcessPool` instances keyed by canonical import header."""
+    """Refcounted local `LeanProcessPool` cache keyed by canonical import header.
+
+    Never evicts a pool while tasks hold leases on it; when `max_pools` pools
+    are active for other headers, callers wait until an idle pool can be evicted.
+    """
 
     def __init__(
         self,
@@ -147,18 +151,29 @@ class LocalPoolCache:
         self.max_pools = max_pools
         self.rss_hard_limit = rss_hard_limit
         self._pools: dict[str, LeanProcessPool] = {}
-        self._lock = asyncio.Lock()
+        self._leases: dict[str, int] = {}
+        self._cond = asyncio.Condition()
 
-    async def get(self, header: ModuleHeader) -> LeanProcessPool:
+    async def acquire_pool(self, header: ModuleHeader) -> tuple[str, LeanProcessPool]:
         key = canonical_header(header.source)
-        async with self._lock:
-            pool = self._pools.get(key)
-            if pool is not None:
-                return pool
-            if len(self._pools) >= self.max_pools:
-                oldest_key, oldest_pool = next(iter(self._pools.items()))
-                del self._pools[oldest_key]
-                await oldest_pool.shutdown_async()
+        async with self._cond:
+            while True:
+                pool = self._pools.get(key)
+                if pool is not None:
+                    self._leases[key] = self._leases.get(key, 0) + 1
+                    return key, pool
+                if len(self._pools) < self.max_pools:
+                    break
+                idle_key = next(
+                    (k for k in self._pools if self._leases.get(k, 0) == 0), None
+                )
+                if idle_key is not None:
+                    evicted = self._pools.pop(idle_key)
+                    self._leases.pop(idle_key, None)
+                    await evicted.shutdown_async()
+                    break
+                await self._cond.wait()
+
             normalized = ModuleHeader(source=key)
             init_timeout = min(self.timeout, 120.0)
 
@@ -188,11 +203,19 @@ class LocalPoolCache:
             )
             await pool.start_async()
             self._pools[key] = pool
-            return pool
+            self._leases[key] = 1
+            return key, pool
+
+    async def release_pool(self, key: str) -> None:
+        async with self._cond:
+            if key in self._leases:
+                self._leases[key] = max(0, self._leases[key] - 1)
+            self._cond.notify_all()
 
     async def aclose(self) -> None:
         pools = list(self._pools.values())
         self._pools.clear()
+        self._leases.clear()
         for pool in pools:
             await pool.shutdown_async()
 
@@ -215,47 +238,50 @@ async def extract_file_local(
         imports = await source_header(
             source, repl=repl, project=lean_dir, timeout=min(timeout, 120.0)
         )
-        pool = await pool_cache.get(imports)
-        entry = await pool.acquire_async(timeout=min(timeout, 120.0))
-        if entry is None:
-            raise LeanRequestTimeout(TimeoutReason.ACQUISITION)
-        async with entry:
-            process = entry.process
-            assert process is not None
-            proofs = await extract_source(
-                source,
-                repl=repl,
-                project=lean_dir,
-                module_name=module_name,
-                options={"autoImplicit": False},
-                timeout=timeout,
-                process=process,
-                verify=not replay,
-            )
-            accepted: list[ReplayProof] = []
-            for proof in proofs:
-                if proof.kind != "tactic":
-                    continue
-                if replay:
-                    try:
-                        await replay_proof(
-                            source,
-                            proof,
-                            repl=repl,
-                            project=lean_dir,
-                            timeout=timeout,
-                            process=process,
-                        )
-                    except (
-                        LeanInteractionException,
-                        ReplayError,
-                        LeanRequestTimeout,
-                    ) as error:
-                        logger.warning(
-                            "Rejected %s:%s: %s", path, proof.range[0], error
-                        )
+        pool_key, pool = await pool_cache.acquire_pool(imports)
+        try:
+            entry = await pool.acquire_async(timeout=min(timeout, 120.0))
+            if entry is None:
+                raise LeanRequestTimeout(TimeoutReason.ACQUISITION)
+            async with entry:
+                process = entry.process
+                assert process is not None
+                proofs = await extract_source(
+                    source,
+                    repl=repl,
+                    project=lean_dir,
+                    module_name=module_name,
+                    options={"autoImplicit": False},
+                    timeout=timeout,
+                    process=process,
+                    verify=not replay,
+                )
+                accepted: list[ReplayProof] = []
+                for proof in proofs:
+                    if proof.kind != "tactic":
                         continue
-                accepted.append(ReplayProof.model_validate(proof.model_dump()))
+                    if replay:
+                        try:
+                            await replay_proof(
+                                source,
+                                proof,
+                                repl=repl,
+                                project=lean_dir,
+                                timeout=timeout,
+                                process=process,
+                            )
+                        except (
+                            LeanInteractionException,
+                            ReplayError,
+                            LeanRequestTimeout,
+                        ) as error:
+                            logger.warning(
+                                "Rejected %s:%s: %s", path, proof.range[0], error
+                            )
+                            continue
+                    accepted.append(ReplayProof.model_validate(proof.model_dump()))
+        finally:
+            await asyncio.shield(pool_cache.release_pool(pool_key))
     return ProofRecord(
         project=identity,
         commit=commit,
