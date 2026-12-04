@@ -201,7 +201,12 @@ class LocalPoolCache:
                 lease_timeout=self.timeout + init_timeout + 60.0,
                 spawn_concurrency_limit=self.max_processes,
             )
-            await pool.start_async()
+            try:
+                await pool.start_async()
+            except BaseException:
+                await asyncio.shield(pool.shutdown_async())
+                self._cond.notify_all()
+                raise
             self._pools[key] = pool
             self._leases[key] = 1
             return key, pool
@@ -234,12 +239,12 @@ async def extract_file_local(
 ) -> ProofRecord:
     source = path.read_text()
     relative = path.relative_to(lean_dir)
-    async with asyncio.timeout(timeout):
-        imports = await source_header(
-            source, repl=repl, project=lean_dir, timeout=min(timeout, 120.0)
-        )
-        pool_key, pool = await pool_cache.acquire_pool(imports)
-        try:
+    imports = await source_header(
+        source, repl=repl, project=lean_dir, timeout=min(timeout, 120.0)
+    )
+    pool_key, pool = await pool_cache.acquire_pool(imports)
+    try:
+        async with asyncio.timeout(timeout):
             entry = await pool.acquire_async(timeout=min(timeout, 120.0))
             if entry is None:
                 raise LeanRequestTimeout(TimeoutReason.ACQUISITION)
@@ -280,8 +285,8 @@ async def extract_file_local(
                             )
                             continue
                     accepted.append(ReplayProof.model_validate(proof.model_dump()))
-        finally:
-            await asyncio.shield(pool_cache.release_pool(pool_key))
+    finally:
+        await asyncio.shield(pool_cache.release_pool(pool_key))
     return ProofRecord(
         project=identity,
         commit=commit,
@@ -392,7 +397,12 @@ async def extract_all(
                         ok_count += 1
                         proofs_count += len(record.proofs)
                     except BaseException as exc:
-                        if isinstance(exc, asyncio.CancelledError):
+                        task = asyncio.current_task()
+                        if isinstance(exc, (KeyboardInterrupt, SystemExit)) or (
+                            isinstance(exc, asyncio.CancelledError)
+                            and task is not None
+                            and task.cancelling() > 0
+                        ):
                             raise
                         fail_out.write(
                             json.dumps(
