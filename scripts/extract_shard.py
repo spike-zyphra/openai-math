@@ -27,13 +27,13 @@ from pathlib import Path
 
 from maxtac import build
 from maxtac.project import LeanProject, Repository
-from maxtac.records import ProofRecord, ReplayProof
+from maxtac.records import ProofRecord, ReplayError, ReplayProof
 from maxtac.repl_adapter.interaction import (
     LeanInteractionException,
     LeanProcess,
     LeanRequestTimeout,
 )
-from maxtac.source import ReplayError, extract_source, replay_proof, source_header
+from maxtac.source import extract_source, replay_proof, source_header
 
 DEFAULT_REPO_URL = "https://github.com/openai/math.git"
 logger = logging.getLogger(__name__)
