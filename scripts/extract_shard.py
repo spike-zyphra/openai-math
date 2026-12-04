@@ -105,7 +105,8 @@ class LocalPoolCache:
         timeout: float,
         *,
         preload: bool,
-        max_pools: int = 2,
+        max_pools: int = 1,
+        rss_hard_limit: int | None = None,
     ):
         self.repl = repl
         self.lean_dir = lean_dir
@@ -113,6 +114,7 @@ class LocalPoolCache:
         self.timeout = timeout
         self.preload = preload
         self.max_pools = max_pools
+        self.rss_hard_limit = rss_hard_limit
         self._pools: dict[str, LeanProcessPool] = {}
         self._lock = asyncio.Lock()
 
@@ -147,7 +149,9 @@ class LocalPoolCache:
                 preload_imports=normalized if self.preload else None,
                 preload_workers=1,
                 initialization_timeout=init_timeout,
-                rss_hard_limit=32 * 1024**3 if platform.system() == "Linux" else None,
+                rss_hard_limit=self.rss_hard_limit
+                if platform.system() == "Linux"
+                else None,
                 lease_timeout=self.timeout + init_timeout + 60.0,
                 spawn_concurrency_limit=self.max_processes,
             )
@@ -199,6 +203,8 @@ async def extract_file_local(
             )
             accepted: list[ReplayProof] = []
             for proof in proofs:
+                if proof.kind != "tactic":
+                    continue
                 if replay:
                     try:
                         await replay_proof(
@@ -243,6 +249,7 @@ async def extract_all(
     replay: bool,
     resume: bool,
     preload: bool,
+    rss_hard_limit: int | None,
 ) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     records_path = out_dir / "records.jsonl"
@@ -265,7 +272,14 @@ async def extract_all(
         cache_get=True,
     )
     repl = build.repl_path()
-    pool_cache = LocalPoolCache(repl, lean_dir, concurrency, timeout, preload=preload)
+    pool_cache = LocalPoolCache(
+        repl,
+        lean_dir,
+        concurrency,
+        timeout,
+        preload=preload,
+        rss_hard_limit=rss_hard_limit,
+    )
     sem = asyncio.Semaphore(concurrency)
     ok_count = len(done_paths)
     fail_count = 0
@@ -361,6 +375,12 @@ def main() -> None:
         help="Disable ForkServer preload (use fresh Lean processes)",
     )
     parser.add_argument(
+        "--max-memory-gb",
+        type=float,
+        default=None,
+        help="Optional per-process RLIMIT_AS ceiling in GiB on Linux (default: unlimited)",
+    )
+    parser.add_argument(
         "--limit", type=int, default=None, help="Extract only the first N files"
     )
     args = parser.parse_args()
@@ -387,6 +407,9 @@ def main() -> None:
         and platform.system() == "Linux"
         and platform.machine() == "x86_64"
     )
+    rss_hard_limit = (
+        int(args.max_memory_gb * 1024**3) if args.max_memory_gb is not None else None
+    )
     commit = git_rev(repo_root)
     asyncio.run(
         extract_all(
@@ -400,6 +423,7 @@ def main() -> None:
             replay=args.replay,
             resume=args.resume,
             preload=preload,
+            rss_hard_limit=rss_hard_limit,
         )
     )
 
