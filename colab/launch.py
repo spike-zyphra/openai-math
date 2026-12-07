@@ -155,6 +155,19 @@ def cmd_run_suite(args: argparse.Namespace) -> None:
     )
 
 
+def cmd_sync(args: argparse.Namespace) -> None:
+    identity = resolve_identity(args.identity)
+    dest = Path(args.dest).expanduser()
+    dest.mkdir(parents=True, exist_ok=True)
+    for session in args.sessions:
+        ssh_cmd = ssh_base(session, identity)[:-1]  # strip root@colab
+        rsh = " ".join(shlex.quote(p) for p in ssh_cmd)
+        src = f"root@colab:{args.remote_dir.rstrip('/')}/"
+        cmd = ["rsync", "-az", "-e", rsh, src, f"{dest}/"]
+        print(f"[sync] {session}:{args.remote_dir} -> {dest}", flush=True)
+        run(cmd)
+
+
 def cmd_down(args: argparse.Namespace) -> None:
     for session in args.sessions:
         run(["colab", "stop", "-s", session])
@@ -229,6 +242,16 @@ def main() -> None:
     p_run.add_argument("--extra-args", default=None, help="Extra extract_shard.py args")
     p_run.add_argument("-i", "--identity", default=None, help="SSH private key path")
 
+    p_sync = sub.add_parser(
+        "sync", help="Rsync outputs from Colab session(s) to local disk"
+    )
+    p_sync.add_argument("sessions", nargs="+", help="Colab session names")
+    p_sync.add_argument("--dest", required=True, help="Local destination directory")
+    p_sync.add_argument(
+        "--remote-dir", default="/content/out/full", help="Remote output dir on VM"
+    )
+    p_sync.add_argument("-i", "--identity", default=None, help="SSH private key path")
+
     p_down = sub.add_parser("down", help="Stop one or more Colab sessions")
     p_down.add_argument("sessions", nargs="+", help="Colab session names to stop")
 
@@ -243,6 +266,8 @@ def main() -> None:
         cmd_bootstrap(args)
     elif args.cmd == "run-suite":
         cmd_run_suite(args)
+    elif args.cmd == "sync":
+        cmd_sync(args)
     elif args.cmd == "down":
         cmd_down(args)
 
