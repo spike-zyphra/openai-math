@@ -177,6 +177,36 @@ def cmd_attach(args: argparse.Namespace) -> None:
     os.execvp("ssh", cmd)
 
 
+def cmd_cache_save(args: argparse.Namespace) -> None:
+    identity = resolve_identity(args.identity)
+    out = Path(args.out).expanduser()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    remote = (
+        "cd /content/openai-math/lean && "
+        "paths=$(ls -d .lake/packages/*/.lake/build .lake/build 2>/dev/null || true); "
+        'if [ -z "$paths" ]; then echo "No Lake build dirs found" >&2; exit 1; fi; '
+        "tar --zstd -cf - $paths"
+    )
+    cmd = [*ssh_base(args.session, identity), remote]
+    print(f"[cache-save] {args.session} -> {out}", flush=True)
+    with out.open("wb") as fh:
+        subprocess.run(cmd, stdout=fh, check=True)
+    size_mb = out.stat().st_size / (1024 * 1024)
+    print(f"[cache-save] Wrote {out} ({size_mb:.1f} MiB)")
+
+
+def cmd_cache_restore(args: argparse.Namespace) -> None:
+    identity = resolve_identity(args.identity)
+    cache = Path(args.cache).expanduser()
+    if not cache.is_file():
+        sys.exit(f"Cache archive not found: {cache}")
+    remote = "mkdir -p /content/openai-math/lean && tar --zstd -xf - -C /content/openai-math/lean"
+    cmd = [*ssh_base(args.session, identity), remote]
+    print(f"[cache-restore] {cache} -> {args.session}", flush=True)
+    run(cmd, stdin_path=cache)
+    print(f"[cache-restore] Restored onto {args.session}")
+
+
 def cmd_down(args: argparse.Namespace) -> None:
     for session in args.sessions:
         run(["colab", "stop", "-s", session])
@@ -268,6 +298,21 @@ def main() -> None:
     p_att.add_argument("--tmux-session", default="extract", help="tmux session name")
     p_att.add_argument("-i", "--identity", default=None, help="SSH private key path")
 
+    p_cs = sub.add_parser(
+        "cache-save",
+        help="Stream Lake .lake/build artifacts from a worker to local .tar.zst",
+    )
+    p_cs.add_argument("session", help="Colab session name")
+    p_cs.add_argument("--out", required=True, help="Local .tar.zst destination path")
+    p_cs.add_argument("-i", "--identity", default=None, help="SSH private key path")
+
+    p_cr = sub.add_parser(
+        "cache-restore", help="Stream a local .tar.zst Lake cache onto a Colab worker"
+    )
+    p_cr.add_argument("session", help="Colab session name")
+    p_cr.add_argument("--cache", required=True, help="Local .tar.zst archive path")
+    p_cr.add_argument("-i", "--identity", default=None, help="SSH private key path")
+
     p_down = sub.add_parser("down", help="Stop one or more Colab sessions")
     p_down.add_argument("sessions", nargs="+", help="Colab session names to stop")
 
@@ -286,6 +331,10 @@ def main() -> None:
         cmd_sync(args)
     elif args.cmd == "attach":
         cmd_attach(args)
+    elif args.cmd == "cache-save":
+        cmd_cache_save(args)
+    elif args.cmd == "cache-restore":
+        cmd_cache_restore(args)
     elif args.cmd == "down":
         cmd_down(args)
 
