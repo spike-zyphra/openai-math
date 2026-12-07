@@ -168,6 +168,15 @@ def cmd_sync(args: argparse.Namespace) -> None:
         run(cmd)
 
 
+def cmd_attach(args: argparse.Namespace) -> None:
+    identity = resolve_identity(args.identity)
+    cmd = ssh_base(args.session, identity)
+    # Insert -t before root@colab so tmux gets a PTY.
+    cmd.insert(-1, "-t")
+    cmd.append(f"tmux attach -t {shlex.quote(args.tmux_session)}")
+    os.execvp("ssh", cmd)
+
+
 def cmd_down(args: argparse.Namespace) -> None:
     for session in args.sessions:
         run(["colab", "stop", "-s", session])
@@ -252,6 +261,13 @@ def main() -> None:
     )
     p_sync.add_argument("-i", "--identity", default=None, help="SSH private key path")
 
+    p_att = sub.add_parser(
+        "attach", help="Attach to the tmux session on a Colab worker"
+    )
+    p_att.add_argument("session", help="Colab session name")
+    p_att.add_argument("--tmux-session", default="extract", help="tmux session name")
+    p_att.add_argument("-i", "--identity", default=None, help="SSH private key path")
+
     p_down = sub.add_parser("down", help="Stop one or more Colab sessions")
     p_down.add_argument("sessions", nargs="+", help="Colab session names to stop")
 
@@ -268,6 +284,8 @@ def main() -> None:
         cmd_run_suite(args)
     elif args.cmd == "sync":
         cmd_sync(args)
+    elif args.cmd == "attach":
+        cmd_attach(args)
     elif args.cmd == "down":
         cmd_down(args)
 
