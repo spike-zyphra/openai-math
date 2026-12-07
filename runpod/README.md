@@ -53,7 +53,19 @@ ssh -A root@<ip> -p <port> \
 Then run `scripts/list_shards.py` and `scripts/extract_shard.py` inside a `tmux`
 session on the pod with `MAXTAC_PYTHON=/workspace/.venv-maxtac/bin/python`.
 
-## 4. List and Terminate Pods
+## 4. Run the Extraction Suite
+
+Run the full resumable extraction suite inside `tmux` on the pod:
+
+```bash
+tmux new -s extract \
+  "/workspace/openai-math/runpod/run_suite.sh --concurrency 16 --out /workspace/out/full 2>&1 | tee /workspace/out/full.log"
+```
+
+To split the full suite across `N` pods, pass `--worker-index I/N` (1-based) on
+each pod. To run the stratified 30-subject smoke probe first, pass `--probe`.
+
+## 5. List and Terminate Pods
 
 ```bash
 uv run runpod/pod.py ls
