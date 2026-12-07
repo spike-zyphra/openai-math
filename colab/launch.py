@@ -134,6 +134,10 @@ def cmd_run_suite(args: argparse.Namespace) -> None:
         suite_parts.append("--probe")
     if args.worker_index:
         suite_parts.extend(["--worker-index", args.worker_index])
+    if args.sync_gcs:
+        suite_parts.extend(["--sync-gcs", args.sync_gcs])
+    if args.idle_kill_minutes is not None:
+        suite_parts.extend(["--idle-kill-minutes", str(args.idle_kill_minutes)])
     if args.extra_args:
         suite_parts.extend(["--extra-args", args.extra_args])
 
@@ -209,6 +213,17 @@ def main() -> None:
     p_run.add_argument("--concurrency", type=int, default=4, help="Lean workers")
     p_run.add_argument("--timeout", type=int, default=180, help="Per-file timeout (s)")
     p_run.add_argument("--worker-index", default=None, help="Shard slice I/N (1-based)")
+    p_run.add_argument(
+        "--sync-gcs",
+        default=None,
+        help="Optional GCS prefix for per-shard + periodic rsync (gs://bucket/prefix)",
+    )
+    p_run.add_argument(
+        "--idle-kill-minutes",
+        type=int,
+        default=15,
+        help="Stop runner after N idle minutes (<5%% CPU and no output changes; 0 disables)",
+    )
     p_run.add_argument("--out", default="/content/out/full", help="Output dir on VM")
     p_run.add_argument("--tmux-session", default="extract", help="tmux session name")
     p_run.add_argument("--extra-args", default=None, help="Extra extract_shard.py args")
