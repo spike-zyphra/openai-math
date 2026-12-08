@@ -60,10 +60,22 @@ done
 
 export PATH="$HOME/.elan/bin:$HOME/.local/bin:$PATH"
 export GLIBC_TUNABLES="${GLIBC_TUNABLES:-glibc.malloc.mmap_max=0:glibc.malloc.arena_max=1}"
+export PYTHONUNBUFFERED=1
+
+# Sample available CPUs BEFORE exporting OMP_NUM_THREADS=1 (GNU nproc honors it).
+if [[ -z "$concurrency" ]]; then
+  cpus="$(nproc 2>/dev/null || echo 8)"
+  max_default="${DEFAULT_MAX_CONCURRENCY:-$cpus}"
+  if (( probe_mode == 1 )); then
+    concurrency=$(( cpus < 4 ? cpus : 4 ))
+  else
+    concurrency=$(( cpus < max_default ? cpus : max_default ))
+  fi
+fi
+
 export OMP_NUM_THREADS=1
 export OPENBLAS_NUM_THREADS=1
 export LEAN_NUM_THREADS=1
-export PYTHONUNBUFFERED=1
 
 # Stdlib helper Python (used for list_shards.py, subject_cache.py, and --build-only).
 helper_python="$(command -v python3 || true)"
@@ -80,16 +92,6 @@ else
     exit 1
   fi
   runner_python="$maxtac_python"
-fi
-
-if [[ -z "$concurrency" ]]; then
-  cpus="$(nproc 2>/dev/null || echo 8)"
-  max_default="${DEFAULT_MAX_CONCURRENCY:-$cpus}"
-  if (( probe_mode == 1 )); then
-    concurrency=$(( cpus < 4 ? cpus : 4 ))
-  else
-    concurrency=$(( cpus < max_default ? cpus : max_default ))
-  fi
 fi
 
 default_out_base="${DEFAULT_OUT_BASE:-$repo_root/out}"
@@ -150,6 +152,18 @@ sample_cpu_pct() {
 }
 
 cpu_busy_pct() {
+  # Prefer cgroup v2 cpu.stat inside containers so a 256-core bare-metal host
+  # does not dilute container CPU usage. Reports % of 1 vCPU (100 = 1 full core,
+  # 3200 = 32 cores), so even a single-core dependency chain stays >> idle_cpu_pct.
+  if [[ -r /sys/fs/cgroup/cpu.stat ]]; then
+    local u1 u2 du
+    u1="$(awk '/^usage_usec /{print $2}' /sys/fs/cgroup/cpu.stat)"
+    sleep 1
+    u2="$(awk '/^usage_usec /{print $2}' /sys/fs/cgroup/cpu.stat)"
+    du=$((u2 - u1))
+    echo $(( du > 0 ? du / 10000 : 0 ))
+    return
+  fi
   local u1 t1 u2 t2 dt du
   read -r u1 t1 < <(sample_cpu_pct)
   sleep 1
@@ -217,13 +231,17 @@ if (( max_runtime_sec > 0 )); then
   timeout_pid="$!"
 fi
 
-if (( idle_kill_minutes > 0 )) && [[ -r /proc/stat ]]; then
+if (( idle_kill_minutes > 0 )) && [[ -r /sys/fs/cgroup/cpu.stat || -r /proc/stat ]]; then
   (
     idle_mins=0
+    olean_dir="$repo_root/lean/.lake/build/lib/lean/OAI"
     while kill -0 "$main_pid" 2>/dev/null; do
       sleep 59
       pct="$(cpu_busy_pct)"
       recent="$(find "$out_dir" -type f -mmin -1 2>/dev/null | head -n 1 || true)"
+      if [[ -z "$recent" && -d "$olean_dir" ]]; then
+        recent="$(find "$olean_dir" -type f -mmin -1 2>/dev/null | head -n 1 || true)"
+      fi
       if (( pct < idle_cpu_pct )) && [[ -z "$recent" ]]; then
         idle_mins=$((idle_mins + 1))
         echo "[watchdog] idle ${idle_mins}/${idle_kill_minutes}m (cpu=${pct}%)" >&2
