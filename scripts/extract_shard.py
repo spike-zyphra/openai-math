@@ -64,8 +64,8 @@ def build_modules(
     env.setdefault("GLIBC_TUNABLES", "glibc.malloc.mmap_max=0:glibc.malloc.arena_max=1")
     env.setdefault("LEAN_NUM_THREADS", "1")
     failed: dict[str, str] = {}
-    for start in range(0, len(modules), batch_size):
-        batch = modules[start : start + batch_size]
+
+    def _build_batch(batch: list[str]) -> None:
         proc = subprocess.run(
             ["lake", "build", *batch],
             cwd=lean_dir,
@@ -75,21 +75,16 @@ def build_modules(
             check=False,
         )
         if proc.returncode == 0:
-            continue
+            return
         if len(batch) == 1:
             failed[batch[0]] = (proc.stderr or proc.stdout).strip()[-1000:]
-            continue
-        for mod in batch:
-            single = subprocess.run(
-                ["lake", "build", mod],
-                cwd=lean_dir,
-                env=env,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            if single.returncode != 0:
-                failed[mod] = (single.stderr or single.stdout).strip()[-1000:]
+            return
+        mid = len(batch) // 2
+        _build_batch(batch[:mid])
+        _build_batch(batch[mid:])
+
+    for start in range(0, len(modules), batch_size):
+        _build_batch(modules[start : start + batch_size])
     return failed
 
 
@@ -303,7 +298,7 @@ def main() -> None:
     parser.add_argument("--repo-url", default=DEFAULT_REPO_URL)
     parser.add_argument("--concurrency", type=int, default=8)
     parser.add_argument("--timeout", type=float, default=180.0)
-    parser.add_argument("--build-batch-size", type=int, default=16)
+    parser.add_argument("--build-batch-size", type=int, default=250)
     parser.add_argument(
         "--skip-build", action="store_true", help="Skip `lake build` before extraction"
     )

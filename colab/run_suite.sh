@@ -16,7 +16,7 @@ probe_mode=0
 concurrency=""
 timeout_sec=180
 shard_size=250
-build_batch_size=16
+build_batch_size=250
 worker_spec=""
 out_dir=""
 sync_dir=""
@@ -236,6 +236,10 @@ for i in "${!all_shards[@]}"; do
   shard_out="$out_dir/$shard_name"
   mkdir -p "$shard_out"
   sync_down_dir "$shard_name" "$shard_out"
+  if [[ -f "$shard_out/summary.json" ]]; then
+    echo "[run_suite] ($((i + 1))/$total) Skipping completed $shard_name"
+    continue
+  fi
   ran=$((ran + 1))
   echo "[run_suite] ($((i + 1))/$total) Extracting $shard_name -> $shard_out"
   # shellcheck disable=SC2086
