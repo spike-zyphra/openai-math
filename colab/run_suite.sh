@@ -19,6 +19,7 @@ shard_size=250
 build_batch_size=16
 worker_spec=""
 out_dir=""
+sync_dir=""
 sync_gcs=""
 sync_interval=300
 idle_kill_minutes=15
@@ -34,6 +35,7 @@ while [[ $# -gt 0 ]]; do
     --build-batch-size) build_batch_size="$2"; shift 2 ;;
     --worker-index) worker_spec="$2"; shift 2 ;;
     --out) out_dir="$2"; shift 2 ;;
+    --sync-dir) sync_dir="${2%/}"; shift 2 ;;
     --sync-gcs) sync_gcs="${2%/}"; shift 2 ;;
     --sync-interval) sync_interval="$2"; shift 2 ;;
     --idle-kill-minutes) idle_kill_minutes="$2"; shift 2 ;;
@@ -75,16 +77,30 @@ mkdir -p "$out_dir"
 
 sync_up_dir() {
   local src="$1"
-  local dst="$2"
+  local rel="${2:-}"
+  if [[ -n "$sync_dir" ]] && [[ -d "$src" ]]; then
+    local target="${sync_dir}${rel:+/$rel}"
+    mkdir -p "$target"
+    rsync -a "$src/" "$target/" || echo "[sync] WARNING: rsync $src -> $target failed" >&2
+  fi
   if [[ -n "$sync_gcs" ]] && [[ -d "$src" ]]; then
-    gsutil -q -m rsync -r "$src" "$dst" || echo "[sync] WARNING: rsync $src -> $dst failed" >&2
+    local target="${sync_gcs}${rel:+/$rel}"
+    gsutil -q -m rsync -r "$src" "$target" || echo "[sync] WARNING: gsutil rsync $src -> $target failed" >&2
   fi
 }
 
 sync_down_dir() {
-  local src="$1"
+  local rel="$1"
   local dst="$2"
+  if [[ -n "$sync_dir" ]]; then
+    local src="${sync_dir}${rel:+/$rel}"
+    if [[ -d "$src" ]]; then
+      mkdir -p "$dst"
+      rsync -a "$src/" "$dst/" 2>/dev/null || true
+    fi
+  fi
   if [[ -n "$sync_gcs" ]]; then
+    local src="${sync_gcs}${rel:+/$rel}"
     mkdir -p "$dst"
     gsutil -q -m rsync -r "$src" "$dst" 2>/dev/null || true
   fi
@@ -137,7 +153,7 @@ if (( idle_kill_minutes > 0 )); then
         if (( idle_mins >= idle_kill_minutes )); then
           echo "[watchdog] underutilized for ${idle_kill_minutes}m; flushing and stopping runner." >&2
           date -u +"%Y-%m-%dT%H:%M:%SZ idle_killed" > "$out_dir/.idle_killed"
-          sync_up_dir "$out_dir" "$sync_gcs"
+          sync_up_dir "$out_dir" ""
           kill -TERM "$main_pid" 2>/dev/null || true
           exit 0
         fi
@@ -149,12 +165,12 @@ if (( idle_kill_minutes > 0 )); then
   watchdog_pid="$!"
 fi
 
-# Periodic background GCS sync so even an in-flight shard is checkpointed.
-if [[ -n "$sync_gcs" ]] && (( sync_interval > 0 )); then
+# Periodic background sync so even an in-flight shard is checkpointed.
+if [[ -n "$sync_dir" || -n "$sync_gcs" ]] && (( sync_interval > 0 )); then
   (
     while kill -0 "$main_pid" 2>/dev/null; do
       sleep "$sync_interval"
-      sync_up_dir "$out_dir" "$sync_gcs"
+      sync_up_dir "$out_dir" ""
     done
   ) &
   sync_bg_pid="$!"
@@ -170,13 +186,13 @@ if (( probe_mode == 1 )); then
     --timeout "$timeout_sec" \
     $extra_args
   date -u +"%Y-%m-%dT%H:%M:%SZ done" > "$out_dir/.done"
-  sync_up_dir "$out_dir" "$sync_gcs"
+  sync_up_dir "$out_dir" ""
   exit 0
 fi
 
 shards_dir="$out_dir/shards"
-if [[ -n "$sync_gcs" ]] && [[ ! -f "$shards_dir/shards.txt" ]]; then
-  sync_down_dir "$sync_gcs/shards" "$shards_dir"
+if [[ -n "$sync_dir" || -n "$sync_gcs" ]] && [[ ! -f "$shards_dir/shards.txt" ]]; then
+  sync_down_dir "shards" "$shards_dir"
 fi
 if [[ ! -f "$shards_dir/shards.txt" ]]; then
   echo "[run_suite] Generating shards (shard-size=$shard_size) -> $shards_dir"
@@ -184,7 +200,7 @@ if [[ ! -f "$shards_dir/shards.txt" ]]; then
     --lean-dir "$repo_root/lean" \
     --out "$shards_dir" \
     --shard-size "$shard_size"
-  sync_up_dir "$shards_dir" "$sync_gcs/shards"
+  sync_up_dir "$shards_dir" "shards"
 fi
 
 mapfile -t all_shards < "$shards_dir/shards.txt"
@@ -209,7 +225,7 @@ if [[ -n "$worker_spec" ]]; then
   fi
 fi
 
-echo "[run_suite] Full suite: $total total shards, worker $worker_idx/$worker_total, concurrency=$concurrency, timeout=${timeout_sec}s, sync=${sync_gcs:-none}, idle_kill=${idle_kill_minutes}m"
+echo "[run_suite] Full suite: $total total shards, worker $worker_idx/$worker_total, concurrency=$concurrency, timeout=${timeout_sec}s, sync_dir=${sync_dir:-none}, sync_gcs=${sync_gcs:-none}, idle_kill=${idle_kill_minutes}m"
 ran=0
 failed=0
 for i in "${!all_shards[@]}"; do
@@ -220,7 +236,7 @@ for i in "${!all_shards[@]}"; do
   shard_name="$(basename "$shard" .jsonl)"
   shard_out="$out_dir/$shard_name"
   mkdir -p "$shard_out"
-  sync_down_dir "$sync_gcs/$shard_name" "$shard_out"
+  sync_down_dir "$shard_name" "$shard_out"
   ran=$((ran + 1))
   echo "[run_suite] ($((i + 1))/$total) Extracting $shard_name -> $shard_out"
   # shellcheck disable=SC2086
@@ -236,11 +252,11 @@ for i in "${!all_shards[@]}"; do
     echo "[run_suite] WARNING: shard $shard_name exited non-zero; continuing." >&2
     failed=$((failed + 1))
   fi
-  sync_up_dir "$shard_out" "$sync_gcs/$shard_name"
+  sync_up_dir "$shard_out" "$shard_name"
 done
 
 date -u +"%Y-%m-%dT%H:%M:%SZ done ran=$ran failed=$failed" > "$out_dir/worker-${worker_idx}of${worker_total}.done"
-sync_up_dir "$out_dir" "$sync_gcs"
+sync_up_dir "$out_dir" ""
 echo "[run_suite] Done: processed $ran shards ($failed non-zero exits). Outputs in $out_dir"
 if (( failed > 0 )); then
   exit 1

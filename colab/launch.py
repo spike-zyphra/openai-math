@@ -134,6 +134,8 @@ def cmd_run_suite(args: argparse.Namespace) -> None:
         suite_parts.append("--probe")
     if args.worker_index:
         suite_parts.extend(["--worker-index", args.worker_index])
+    if args.sync_dir:
+        suite_parts.extend(["--sync-dir", args.sync_dir])
     if args.sync_gcs:
         suite_parts.extend(["--sync-gcs", args.sync_gcs])
     if args.idle_kill_minutes is not None:
@@ -149,17 +151,57 @@ def cmd_run_suite(args: argparse.Namespace) -> None:
         f"{shlex.quote(f'{inner} 2>&1 | tee {log_path}')}"
     )
     run([*ssh_base(args.session, identity), tmux_cmd])
+    if args.kernel_keepalive:
+        # Keep the Colab Jupyter kernel BUSY while the tmux session lives so
+        # Colab's ~90m idle-kernel reaper does not reclaim the VM when the local
+        # machine sleeps. Exits automatically when tmux ends or trips watchdog.
+        keepalive_code = (
+            "import subprocess, time\n"
+            f"while subprocess.run(['tmux', 'has-session', '-t', {args.tmux_session!r}]).returncode == 0:\n"
+            "    time.sleep(30)\n"
+        )
+        proc = subprocess.Popen(
+            ["colab", "exec", "-s", args.session],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        assert proc.stdin is not None
+        proc.stdin.write(keepalive_code.encode("utf-8"))
+        proc.stdin.close()
     print(
-        f"Started tmux session '{args.tmux_session}' on Colab '{args.session}'. "
-        f"Log: {log_path}"
+        f"Started tmux session '{args.tmux_session}' on Colab '{args.session}' "
+        f"(kernel_keepalive={args.kernel_keepalive}). Log: {log_path}"
     )
+
+
+def active_sessions() -> set[str]:
+    out = subprocess.run(
+        ["colab", "sessions"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    names: set[str] = set()
+    for line in out.stdout.splitlines():
+        line = line.strip()
+        if line.startswith("[") and "]" in line:
+            name = line[1 : line.index("]")]
+            if name != "colab":
+                names.add(name)
+    return names
 
 
 def cmd_sync(args: argparse.Namespace) -> None:
     identity = resolve_identity(args.identity)
     dest = Path(args.dest).expanduser()
     dest.mkdir(parents=True, exist_ok=True)
+    live = active_sessions()
     for session in args.sessions:
+        if session not in live:
+            print(f"[sync] skipping inactive session '{session}'", flush=True)
+            continue
         ssh_cmd = ssh_base(session, identity)[:-1]  # strip root@colab
         rsh = " ".join(shlex.quote(p) for p in ssh_cmd)
         src = f"root@colab:{args.remote_dir.rstrip('/')}/"
@@ -266,6 +308,11 @@ def main() -> None:
     p_run.add_argument("--timeout", type=int, default=180, help="Per-file timeout (s)")
     p_run.add_argument("--worker-index", default=None, help="Shard slice I/N (1-based)")
     p_run.add_argument(
+        "--sync-dir",
+        default=None,
+        help="Optional mounted durable directory (e.g. /content/drive/MyDrive/openai-math-out/full)",
+    )
+    p_run.add_argument(
         "--sync-gcs",
         default=None,
         help="Optional GCS prefix for per-shard + periodic rsync (gs://bucket/prefix)",
@@ -275,6 +322,12 @@ def main() -> None:
         type=int,
         default=15,
         help="Stop runner after N idle minutes (<5%% CPU and no output changes; 0 disables)",
+    )
+    p_run.add_argument(
+        "--kernel-keepalive",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Keep Colab Jupyter kernel BUSY while tmux runs so Colab does not idle-reap it (default: true)",
     )
     p_run.add_argument("--out", default="/content/out/full", help="Output dir on VM")
     p_run.add_argument("--tmux-session", default="extract", help="tmux session name")
