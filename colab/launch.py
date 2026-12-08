@@ -132,6 +132,8 @@ def cmd_run_suite(args: argparse.Namespace) -> None:
     ]
     if args.probe:
         suite_parts.append("--probe")
+    if args.build_only:
+        suite_parts.append("--build-only")
     if args.worker_index:
         suite_parts.extend(["--worker-index", args.worker_index])
     if args.sync_dir:
@@ -305,6 +307,11 @@ def main() -> None:
     )
     p_run.add_argument("session", help="Colab session name")
     p_run.add_argument("--probe", action="store_true", help="Run probe_suite.py")
+    p_run.add_argument(
+        "--build-only",
+        action="store_true",
+        help="Only run `lake build` across shards (no proof extraction)",
+    )
     p_run.add_argument("--concurrency", type=int, default=8, help="Lean workers")
     p_run.add_argument("--timeout", type=int, default=180, help="Per-file timeout (s)")
     p_run.add_argument("--worker-index", default=None, help="Shard slice I/N (1-based)")

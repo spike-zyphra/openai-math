@@ -52,14 +52,28 @@ def git_rev(repo_root: Path) -> str:
     ).strip()
 
 
+def module_olean_path(lean_dir: Path, module: str) -> Path:
+    return (
+        lean_dir
+        / ".lake"
+        / "build"
+        / "lib"
+        / "lean"
+        / Path(*module.split(".")).with_suffix(".olean")
+    )
+
+
 def build_modules(
     lean_dir: Path, modules: list[str], batch_size: int
 ) -> dict[str, str]:
-    """Compile shard modules in small `lake build` batches to avoid mmap limits.
+    """Compile shard modules in parallel batches with binary-split fallback.
 
-    Returns `{module: stderr}` for any modules that fail to build so callers can
-    record build failures and still extract the remaining modules.
+    Skips modules whose `.olean` already exists on disk (e.g. from a procedural
+    cache). Returns `{module: stderr}` for any modules that fail to build.
     """
+    missing = [m for m in modules if not module_olean_path(lean_dir, m).exists()]
+    if not missing:
+        return {}
     env = dict(os.environ)
     env.setdefault("GLIBC_TUNABLES", "glibc.malloc.mmap_max=0:glibc.malloc.arena_max=1")
     # Unset LEAN_NUM_THREADS so Lake's own Lean task scheduler runs parallel jobs.
@@ -84,8 +98,8 @@ def build_modules(
         _build_batch(batch[:mid])
         _build_batch(batch[mid:])
 
-    for start in range(0, len(modules), batch_size):
-        _build_batch(modules[start : start + batch_size])
+    for start in range(0, len(missing), batch_size):
+        _build_batch(missing[start : start + batch_size])
     return failed
 
 
@@ -304,6 +318,11 @@ def main() -> None:
         "--skip-build", action="store_true", help="Skip `lake build` before extraction"
     )
     parser.add_argument(
+        "--build-only",
+        action="store_true",
+        help="Only run `lake build` for the shard and write build_summary.json",
+    )
+    parser.add_argument(
         "--replay", action="store_true", help="Enable tactic replay during extraction"
     )
     parser.add_argument(
@@ -333,10 +352,28 @@ def main() -> None:
         entries = entries[: args.limit]
 
     build_failures: dict[str, str] = {}
+    t_build = time.monotonic()
     if not args.skip_build and entries:
         build_failures = build_modules(
             args.lean_dir, [e["module"] for e in entries], args.build_batch_size
         )
+    if args.build_only:
+        args.out.mkdir(parents=True, exist_ok=True)
+        summary = {
+            "total": len(entries),
+            "built": len(entries) - len(build_failures),
+            "failed": len(build_failures),
+            "seconds": round(time.monotonic() - t_build, 2),
+        }
+        (args.out / "build_summary.json").write_text(
+            json.dumps(summary, indent=2) + "\n"
+        )
+        if build_failures:
+            with (args.out / "build_failures.jsonl").open("w") as f:
+                for mod, err in build_failures.items():
+                    f.write(json.dumps({"module": mod, "error": err}) + "\n")
+        print(json.dumps(summary), flush=True)
+        return
 
     rss_hard_limit = (
         int(args.max_memory_gb * 1024**3) if args.max_memory_gb is not None else None

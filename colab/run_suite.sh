@@ -13,6 +13,7 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 maxtac_python="${MAXTAC_PYTHON:-/content/.venv-maxtac/bin/python}"
 probe_mode=0
+build_only=0
 concurrency=""
 timeout_sec=180
 shard_size=250
@@ -29,6 +30,7 @@ extra_args=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --probe) probe_mode=1; shift ;;
+    --build-only) build_only=1; shift ;;
     --concurrency) concurrency="$2"; shift 2 ;;
     --timeout) timeout_sec="$2"; shift 2 ;;
     --shard-size) shard_size="$2"; shift 2 ;;
@@ -224,24 +226,42 @@ if [[ -n "$worker_spec" ]]; then
   fi
 fi
 
-echo "[run_suite] Full suite: $total total shards, worker $worker_idx/$worker_total, concurrency=$concurrency, timeout=${timeout_sec}s, sync_dir=${sync_dir:-none}, sync_gcs=${sync_gcs:-none}, idle_kill=${idle_kill_minutes}m"
+echo "[run_suite] Full suite: $total total shards, worker $worker_idx/$worker_total, concurrency=$concurrency, timeout=${timeout_sec}s, build_only=$build_only, sync_dir=${sync_dir:-none}, sync_gcs=${sync_gcs:-none}, idle_kill=${idle_kill_minutes}m"
 ran=0
 failed=0
+prev_subject=""
 for i in "${!all_shards[@]}"; do
   if (( (i % worker_total) + 1 != worker_idx )); then
     continue
   fi
   shard="${all_shards[$i]}"
   shard_name="$(basename "$shard" .jsonl)"
+  subject="${shard_name#shard-*-}"
+  if [[ -n "$prev_subject" && "$subject" != "$prev_subject" ]]; then
+    ir_prev="$repo_root/lean/.lake/build/ir/OAI/$prev_subject"
+    if [[ -d "$ir_prev" ]]; then
+      echo "[run_suite] Pruning .c IR for completed subject $prev_subject"
+      find "$ir_prev" -name '*.c' -delete 2>/dev/null || true
+    fi
+  fi
+  prev_subject="$subject"
   shard_out="$out_dir/$shard_name"
   mkdir -p "$shard_out"
   sync_down_dir "$shard_name" "$shard_out"
-  if [[ -f "$shard_out/summary.json" ]]; then
+  done_marker="$shard_out/summary.json"
+  if (( build_only == 1 )); then
+    done_marker="$shard_out/build_summary.json"
+  fi
+  if [[ -f "$done_marker" ]]; then
     echo "[run_suite] ($((i + 1))/$total) Skipping completed $shard_name"
     continue
   fi
   ran=$((ran + 1))
-  echo "[run_suite] ($((i + 1))/$total) Extracting $shard_name -> $shard_out"
+  build_only_flag=""
+  if (( build_only == 1 )); then
+    build_only_flag="--build-only"
+  fi
+  echo "[run_suite] ($((i + 1))/$total) Running $shard_name -> $shard_out (build_only=$build_only)"
   # shellcheck disable=SC2086
   if ! "$maxtac_python" "$repo_root/scripts/extract_shard.py" \
     --lean-dir "$repo_root/lean" \
@@ -251,6 +271,7 @@ for i in "${!all_shards[@]}"; do
     --timeout "$timeout_sec" \
     --build-batch-size "$build_batch_size" \
     --resume \
+    $build_only_flag \
     $extra_args; then
     echo "[run_suite] WARNING: shard $shard_name exited non-zero; continuing." >&2
     failed=$((failed + 1))
