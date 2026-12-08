@@ -407,8 +407,8 @@ finish_subject() {
 
   local ir_dir="$repo_root/lean/.lake/build/ir/OAI/$subj"
   if [[ -d "$ir_dir" ]]; then
-    echo "[run_suite] Pruning .c IR for completed subject $subj"
-    find "$ir_dir" -name '*.c' -delete 2>/dev/null || true
+    echo "[run_suite] Pruning .c and .setup.json IR for completed subject $subj"
+    find "$ir_dir" \( -name '*.c' -o -name '*.setup.json' -o -name '*.c.hash' \) -delete 2>/dev/null || true
   fi
 
   # Extract-only workers pull self-contained subject tarballs, so pruning
@@ -513,6 +513,13 @@ for i in "${!assigned_shards[@]}"; do
     echo "[run_suite] WARNING: shard $shard_name exited non-zero; continuing." >&2
     failed=$((failed + 1))
     subject_failed=$((subject_failed + 1))
+  fi
+  # Lake writes a ~5.9 MB `.setup.json` per module that is never read once its
+  # `.olean` is built (`lake build --no-build` stays up-to-date without it).
+  # Prune after each shard so large subjects (e.g. Analysis, 29k files) never
+  # exhaust container disk mid-subject.
+  if [[ -d "$repo_root/lean/.lake/build/ir/OAI" ]]; then
+    find "$repo_root/lean/.lake/build/ir/OAI" -name '*.setup.json' -delete 2>/dev/null || true
   fi
   sync_up_dir "$shard_out" "$shard_name"
 done
