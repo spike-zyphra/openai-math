@@ -62,7 +62,8 @@ def build_modules(
     """
     env = dict(os.environ)
     env.setdefault("GLIBC_TUNABLES", "glibc.malloc.mmap_max=0:glibc.malloc.arena_max=1")
-    env.setdefault("LEAN_NUM_THREADS", "1")
+    # Unset LEAN_NUM_THREADS so Lake's own Lean task scheduler runs parallel jobs.
+    env.pop("LEAN_NUM_THREADS", None)
     failed: dict[str, str] = {}
 
     def _build_batch(batch: list[str]) -> None:
