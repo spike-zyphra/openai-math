@@ -73,12 +73,17 @@ def _project_key(entry: dict[str, str]) -> str:
 
 
 def assign_worker_shards(
-    shard_paths: list[Path], worker_idx: int, worker_total: int
+    shard_paths: list[Path],
+    worker_idx: int,
+    worker_total: int,
+    *,
+    whole_subjects: bool = False,
 ) -> list[Path]:
     """Partition shards across `worker_total` workers via LPT bin-packing.
 
-    Keeps whole subjects together when `worker_total` fits cleanly (<= 6 on
-    openai/math, <1.6% cross-subject imports). For larger fleets, splits
+    Keeps whole subjects together when `whole_subjects=True` or when
+    `worker_total` fits cleanly (<= 6 on openai/math, <1.6% cross-subject
+    imports). For larger extract fleets (`whole_subjects=False`), splits
     oversized subjects along contiguous `OAI.<Subject>.<Project>` boundaries
     before packing. Preserves `shards.txt` order within each worker's slice so
     intra-subject Lake builds and `.c` IR pruning remain contiguous.
@@ -114,7 +119,7 @@ def assign_worker_shards(
     units: list[tuple[int, str, list[Path]]] = []
     for subj, paths in by_subject.items():
         subj_files = sum(shard_sizes[p] for p in paths)
-        if subj_files <= unit_cap or len(paths) == 1:
+        if whole_subjects or subj_files <= unit_cap or len(paths) == 1:
             units.append((subj_files, subj, paths))
             continue
         clusters: list[tuple[str, list[Path]]] = []
@@ -179,6 +184,11 @@ def main() -> None:
         default=None,
         help="Emit LPT-assigned shard paths for worker I/N (1-based) from --shards-index.",
     )
+    parser.add_argument(
+        "--whole-subjects",
+        action="store_true",
+        help="Never split a subject across workers (required when uploading per-subject caches).",
+    )
     args = parser.parse_args()
 
     if args.select_worker is not None:
@@ -197,7 +207,14 @@ def main() -> None:
         resolved = [
             p if p.exists() else args.shards_index.parent / p.name for p in all_paths
         ]
-        chosen_resolved = set(assign_worker_shards(resolved, worker_idx, worker_total))
+        chosen_resolved = set(
+            assign_worker_shards(
+                resolved,
+                worker_idx,
+                worker_total,
+                whole_subjects=args.whole_subjects,
+            )
+        )
         for orig, res in zip(all_paths, resolved):
             if res in chosen_resolved:
                 print(orig)

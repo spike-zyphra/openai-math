@@ -26,21 +26,12 @@ import platform
 import subprocess
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from maxtac import build
-from maxtac.project import LeanProject, Repository
-from maxtac.records import (
-    ProofRecord,
-    ReplayError,
-    ReplayProof,
-    extract_source,
-    replay_proof,
-)
-from maxtac.repl_adapter.interaction import (
-    LeanInteractionException,
-    LeanProcess,
-    LeanRequestTimeout,
-)
+if TYPE_CHECKING:
+    from maxtac.project import LeanProject
+    from maxtac.records import ProofRecord
+    from maxtac.repl_adapter.interaction import LeanProcess
 
 DEFAULT_REPO_URL = "https://github.com/openai/math.git"
 logger = logging.getLogger(__name__)
@@ -115,6 +106,18 @@ async def extract_file_with_process(
     timeout: float,
     replay: bool,
 ) -> ProofRecord:
+    from maxtac.records import (
+        ProofRecord,
+        ReplayError,
+        ReplayProof,
+        extract_source,
+        replay_proof,
+    )
+    from maxtac.repl_adapter.interaction import (
+        LeanInteractionException,
+        LeanRequestTimeout,
+    )
+
     source = path.read_text()
     relative = path.relative_to(lean_dir)
     async with asyncio.timeout(timeout):
@@ -177,6 +180,10 @@ async def extract_all(
     rss_hard_limit: int | None,
     build_failures: dict[str, str] | None = None,
 ) -> None:
+    from maxtac import build
+    from maxtac.project import LeanProject, Repository
+    from maxtac.repl_adapter.interaction import LeanProcess
+
     out_dir.mkdir(parents=True, exist_ok=True)
     records_path = out_dir / "records.jsonl"
     failures_path = out_dir / "failures.jsonl"

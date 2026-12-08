@@ -113,8 +113,27 @@ def cmd_bootstrap(args: argparse.Namespace) -> None:
         env_parts.append(f"REPO_REF={shlex.quote(args.repo_ref)}")
     if args.maxtac_url:
         env_parts.append(f"MAXTAC_URL={shlex.quote(args.maxtac_url)}")
-    flags = " --skip-lean-bootstrap" if args.skip_lean_bootstrap else ""
-    remote = f"{' '.join(env_parts)} bash -s --{flags}"
+    if args.lake_deps_url:
+        env_parts.append(f"LAKE_DEPS_URL={shlex.quote(args.lake_deps_url)}")
+    flags: list[str] = []
+    if args.skip_maxtac:
+        flags.append("--skip-maxtac")
+    if args.skip_lean_bootstrap:
+        flags.append("--skip-lean-bootstrap")
+    if args.presigned_manifest:
+        local_manifest = Path(args.presigned_manifest).expanduser()
+        if not local_manifest.is_file():
+            sys.exit(f"Presigned manifest not found: {local_manifest}")
+        remote_manifest = "/content/out/presigned-manifest.json"
+        upload_cmd = (
+            "mkdir -p /content/out && "
+            f"cat > {shlex.quote(remote_manifest)} && "
+            f"chmod 600 {shlex.quote(remote_manifest)}"
+        )
+        run([*ssh_base(args.session, identity), upload_cmd], stdin_path=local_manifest)
+        flags.extend(["--manifest", remote_manifest])
+    flag_str = f" {' '.join(shlex.quote(f) for f in flags)}" if flags else ""
+    remote = f"{' '.join(env_parts)} bash -s --{flag_str}"
     cmd = [*ssh_base(args.session, identity), remote]
     run(cmd, stdin_path=COLAB_DIR / "bootstrap.sh")
 
@@ -136,6 +155,18 @@ def cmd_run_suite(args: argparse.Namespace) -> None:
         suite_parts.append("--build-only")
     if args.worker_index:
         suite_parts.extend(["--worker-index", args.worker_index])
+    if args.presigned_manifest:
+        local_manifest = Path(args.presigned_manifest).expanduser()
+        if not local_manifest.is_file():
+            sys.exit(f"Presigned manifest not found: {local_manifest}")
+        remote_manifest = f"{args.out.rstrip('/')}/presigned-manifest.json"
+        upload_cmd = (
+            f"mkdir -p {shlex.quote(args.out)} && "
+            f"cat > {shlex.quote(remote_manifest)} && "
+            f"chmod 600 {shlex.quote(remote_manifest)}"
+        )
+        run([*ssh_base(args.session, identity), upload_cmd], stdin_path=local_manifest)
+        suite_parts.extend(["--presigned-manifest", remote_manifest])
     if args.sync_dir:
         suite_parts.extend(["--sync-dir", args.sync_dir])
     if args.sync_gcs:
@@ -297,9 +328,24 @@ def main() -> None:
     )
     p_boot.add_argument("-i", "--identity", default=None, help="SSH private key path")
     p_boot.add_argument(
+        "--skip-maxtac",
+        action="store_true",
+        help="Skip installing maxtac and building the Lean REPL (for --build-only workers)",
+    )
+    p_boot.add_argument(
         "--skip-lean-bootstrap",
         action="store_true",
         help="Skip scripts/bootstrap_lean.sh",
+    )
+    p_boot.add_argument(
+        "--lake-deps-url",
+        default=None,
+        help="Presigned GET URL for lake-deps.tar.zst (skips lake exe cache get)",
+    )
+    p_boot.add_argument(
+        "--presigned-manifest",
+        default=None,
+        help="Local presigned manifest JSON (uploaded to VM to restore lake-deps.tar.zst)",
     )
 
     p_run = sub.add_parser(
@@ -315,6 +361,11 @@ def main() -> None:
     p_run.add_argument("--concurrency", type=int, default=8, help="Lean workers")
     p_run.add_argument("--timeout", type=int, default=180, help="Per-file timeout (s)")
     p_run.add_argument("--worker-index", default=None, help="Shard slice I/N (1-based)")
+    p_run.add_argument(
+        "--presigned-manifest",
+        default=None,
+        help="Local presigned B2 manifest JSON (uploaded to VM and passed to run_suite.sh)",
+    )
     p_run.add_argument(
         "--sync-dir",
         default=None,
