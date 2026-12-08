@@ -226,15 +226,18 @@ if [[ -n "$worker_spec" ]]; then
   fi
 fi
 
-echo "[run_suite] Full suite: $total total shards, worker $worker_idx/$worker_total, concurrency=$concurrency, timeout=${timeout_sec}s, build_only=$build_only, sync_dir=${sync_dir:-none}, sync_gcs=${sync_gcs:-none}, idle_kill=${idle_kill_minutes}m"
+mapfile -t assigned_shards < <(
+  "$maxtac_python" "$repo_root/scripts/list_shards.py" \
+    --shards-index "$shards_dir/shards.txt" \
+    --select-worker "$worker_idx/$worker_total"
+)
+assigned_total="${#assigned_shards[@]}"
+echo "[run_suite] Full suite: $total total shards ($assigned_total assigned to worker $worker_idx/$worker_total via LPT), concurrency=$concurrency, timeout=${timeout_sec}s, build_only=$build_only, sync_dir=${sync_dir:-none}, sync_gcs=${sync_gcs:-none}, idle_kill=${idle_kill_minutes}m"
 ran=0
 failed=0
 prev_subject=""
-for i in "${!all_shards[@]}"; do
-  if (( (i % worker_total) + 1 != worker_idx )); then
-    continue
-  fi
-  shard="${all_shards[$i]}"
+for i in "${!assigned_shards[@]}"; do
+  shard="${assigned_shards[$i]}"
   shard_name="$(basename "$shard" .jsonl)"
   subject="${shard_name#shard-*-}"
   if [[ -n "$prev_subject" && "$subject" != "$prev_subject" ]]; then
@@ -253,7 +256,7 @@ for i in "${!all_shards[@]}"; do
     done_marker="$shard_out/build_summary.json"
   fi
   if [[ -f "$done_marker" ]]; then
-    echo "[run_suite] ($((i + 1))/$total) Skipping completed $shard_name"
+    echo "[run_suite] ($((i + 1))/$assigned_total) Skipping completed $shard_name"
     continue
   fi
   ran=$((ran + 1))
@@ -261,7 +264,7 @@ for i in "${!all_shards[@]}"; do
   if (( build_only == 1 )); then
     build_only_flag="--build-only"
   fi
-  echo "[run_suite] ($((i + 1))/$total) Running $shard_name -> $shard_out (build_only=$build_only)"
+  echo "[run_suite] ($((i + 1))/$assigned_total) Running $shard_name -> $shard_out (build_only=$build_only)"
   # shellcheck disable=SC2086
   if ! "$maxtac_python" "$repo_root/scripts/extract_shard.py" \
     --lean-dir "$repo_root/lean" \
