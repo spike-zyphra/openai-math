@@ -158,10 +158,11 @@ def cmd_run_suite(args: argparse.Namespace) -> None:
         keepalive_code = (
             "import subprocess, time\n"
             f"while subprocess.run(['tmux', 'has-session', '-t', {args.tmux_session!r}]).returncode == 0:\n"
-            "    time.sleep(30)\n"
+            "    print('.', end='', flush=True)\n"
+            "    time.sleep(60)\n"
         )
         proc = subprocess.Popen(
-            ["colab", "exec", "-s", args.session],
+            ["colab", "exec", "-s", args.session, "--timeout", "0"],
             stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -205,7 +206,7 @@ def cmd_sync(args: argparse.Namespace) -> None:
         ssh_cmd = ssh_base(session, identity)[:-1]  # strip root@colab
         rsh = " ".join(shlex.quote(p) for p in ssh_cmd)
         src = f"root@colab:{args.remote_dir.rstrip('/')}/"
-        cmd = ["rsync", "-az", "-e", rsh, src, f"{dest}/"]
+        cmd = ["rsync", "-auz", "-e", rsh, src, f"{dest}/"]
         print(f"[sync] {session}:{args.remote_dir} -> {dest}", flush=True)
         run(cmd)
 
