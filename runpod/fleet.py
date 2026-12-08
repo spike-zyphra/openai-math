@@ -35,7 +35,7 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from botocore.exceptions import BotoCoreError, ClientError
@@ -88,6 +88,8 @@ class FleetState(BaseModel):
     vcpu: int
     disk_gb: int
     created_at: str
+    max_runtime_hours: float = 12.0
+    deadline_at: str | None = None
     workers: list[FleetWorker]
 
 
@@ -262,6 +264,8 @@ def bootstrap_and_launch_worker(
         str(args.timeout),
         "--idle-kill-minutes",
         str(args.idle_kill_minutes),
+        "--max-runtime-hours",
+        str(args.max_runtime_hours),
     ]
     if args.mode == WorkerMode.BUILD:
         suite_parts.append("--build-only")
@@ -385,6 +389,12 @@ def cmd_up(args: argparse.Namespace) -> None:
         return
 
     workers: list[FleetWorker] = []
+    now = datetime.now(UTC)
+    deadline_at = (
+        (now + timedelta(hours=args.max_runtime_hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        if args.max_runtime_hours > 0
+        else None
+    )
     state = FleetState(
         fleet_name=args.name,
         mode=args.mode,
@@ -393,7 +403,9 @@ def cmd_up(args: argparse.Namespace) -> None:
         flavor=flavor,
         vcpu=args.vcpu,
         disk_gb=disk_gb,
-        created_at=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        created_at=now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        max_runtime_hours=args.max_runtime_hours,
+        deadline_at=deadline_at,
         workers=workers,
     )
 
@@ -482,6 +494,7 @@ def probe_worker(api_key: str, worker: FleetWorker, identity: str | None) -> dic
             "cost": 0.0,
             "tmux": "-",
             "done": False,
+            "stopped_marker": False,
             "progress": "-",
             "disk": "-",
             "tail": "",
@@ -495,6 +508,7 @@ def probe_worker(api_key: str, worker: FleetWorker, identity: str | None) -> dic
             "cost": cost,
             "tmux": "off",
             "done": False,
+            "stopped_marker": False,
             "progress": "-",
             "disk": "-",
             "tail": "",
@@ -508,6 +522,7 @@ def probe_worker(api_key: str, worker: FleetWorker, identity: str | None) -> dic
             f"tmux has-session -t {tmux_q} 2>/dev/null && echo TMUX=up || echo TMUX=off; "
             f"ls {out_q}/worker-*.done >/dev/null 2>&1 && echo DONE=1 || echo DONE=0; "
             f"ls {out_q}/.idle_killed >/dev/null 2>&1 && echo IDLE=1 || echo IDLE=0; "
+            f"ls {out_q}/.max_runtime_reached >/dev/null 2>&1 && echo TIMEDOUT=1 || echo TIMEDOUT=0; "
             f"pushed=$(wc -l < {out_q}/pushed-subjects.txt 2>/dev/null || echo 0); "
             f"shards=$(find {out_q} -maxdepth 2 \\( -name build_summary.json -o -name summary.json \\) 2>/dev/null | wc -l); "
             f'echo "PROG=$shards/{worker.assigned_shards} pushed=$pushed"; '
@@ -527,15 +542,20 @@ def probe_worker(api_key: str, worker: FleetWorker, identity: str | None) -> dic
                 k, v = line.split("=", 1)
                 kv[k.strip()] = v.strip()
         done = kv.get("DONE") == "1"
+        idle = kv.get("IDLE") == "1"
+        timedout = kv.get("TIMEDOUT") == "1"
         tmux_state = kv.get("TMUX", "?")
-        if kv.get("IDLE") == "1":
+        if idle:
             tmux_state += "(idle)"
+        if timedout:
+            tmux_state += "(timeout)"
         return {
             "worker": worker,
             "status": status,
             "cost": cost,
             "tmux": tmux_state,
             "done": done,
+            "stopped_marker": done or idle or timedout,
             "progress": kv.get("PROG", "?"),
             "disk": kv.get("DISK", "?"),
             "tail": kv.get("TAIL", ""),
@@ -547,6 +567,7 @@ def probe_worker(api_key: str, worker: FleetWorker, identity: str | None) -> dic
             "cost": cost,
             "tmux": "ssh-err",
             "done": False,
+            "stopped_marker": False,
             "progress": str(exc)[:40],
             "disk": "-",
             "tail": "",
@@ -566,29 +587,47 @@ def cmd_status(args: argparse.Namespace) -> None:
             rows.append(fut.result())
     rows.sort(key=lambda r: r["worker"].index)
 
+    deadline_expired = False
+    deadline_str = "none"
+    if state.deadline_at:
+        deadline_dt = datetime.strptime(
+            state.deadline_at, "%Y-%m-%dT%H:%M:%SZ"
+        ).replace(tzinfo=UTC)
+        rem = deadline_dt - datetime.now(UTC)
+        if rem.total_seconds() <= 0:
+            deadline_expired = True
+            deadline_str = f"{state.deadline_at} (EXPIRED)"
+        else:
+            hrs, rem_s = divmod(int(rem.total_seconds()), 3600)
+            mins = rem_s // 60
+            deadline_str = f"{state.deadline_at} ({hrs}h{mins:02d}m left)"
+
     print(
         f"Fleet: {state.fleet_name} (mode={state.mode}, {state.flavor}-{state.vcpu}, "
-        f"bucket={state.bucket}/{state.prefix})"
+        f"bucket={state.bucket}/{state.prefix}, deadline={deadline_str})"
     )
     print(
-        f"{'name':<18} {'pod_id':<16} {'status':<8} {'tmux':<10} {'done':<5} "
+        f"{'name':<18} {'pod_id':<16} {'status':<8} {'tmux':<14} {'done':<5} "
         f"{'progress':<22} {'disk':<16} {'$/hr':>6}"
     )
     total_cost = 0.0
-    to_stop: list[FleetWorker] = []
+    to_stop: list[tuple[FleetWorker, str]] = []
     for r in rows:
         w: FleetWorker = r["worker"]
         if r["status"] == "RUNNING":
             total_cost += r["cost"]
         print(
-            f"{w.pod_name:<18} {w.pod_id:<16} {r['status']:<8} {r['tmux']:<10} "
+            f"{w.pod_name:<18} {w.pod_id:<16} {r['status']:<8} {r['tmux']:<14} "
             f"{'yes' if r['done'] else 'no':<5} {r['progress']:<22} "
             f"{r['disk']:<16} ${r['cost']:>5.2f}"
         )
         if r["tail"]:
             print(f"  tail: {r['tail']}")
-        if r["status"] == "RUNNING" and r["done"] and r["tmux"] == "off":
-            to_stop.append(w)
+        if r["status"] == "RUNNING":
+            if deadline_expired:
+                to_stop.append((w, "deadline expired"))
+            elif r["stopped_marker"] and r["tmux"].startswith("off"):
+                to_stop.append((w, "finished/stopped"))
 
     print(f"Active burn: ${total_cost:.2f}/hr")
 
@@ -609,10 +648,10 @@ def cmd_status(args: argparse.Namespace) -> None:
             print(f"B2 listing skipped: {exc}", file=sys.stderr)
 
     if args.stop_done and to_stop:
-        for w in to_stop:
+        for w, reason in to_stop:
             try:
                 pod_api.api(api_key, "DELETE", f"/pods/{w.pod_id}")
-                print(f"Auto-terminated finished pod {w.pod_name} ({w.pod_id})")
+                print(f"Auto-terminated pod {w.pod_name} ({w.pod_id}): {reason}")
             except pod_api.RunPodAPIError as err:
                 print(f"Failed to terminate {w.pod_id}: {err}", file=sys.stderr)
 
@@ -692,6 +731,12 @@ def main() -> None:
     p_up.add_argument("--timeout", type=int, default=180)
     p_up.add_argument("--ttl-hours", type=float, default=48.0)
     p_up.add_argument("--idle-kill-minutes", type=int, default=20)
+    p_up.add_argument(
+        "--max-runtime-hours",
+        type=float,
+        default=12.0,
+        help="Hard max fleet/worker runtime in hours (0 disables; default: 12.0)",
+    )
     p_up.add_argument("--wait-timeout", type=int, default=300)
     p_up.add_argument("--no-lake-deps", action="store_true")
     p_up.add_argument("--no-check-existing", action="store_true")
@@ -705,7 +750,7 @@ def main() -> None:
     p_st.add_argument(
         "--stop-done",
         action="store_true",
-        help="Terminate pods that wrote worker-*.done and exited tmux",
+        help="Terminate pods that finished/timed out/idled out, or all pods past deadline",
     )
 
     p_dn = sub.add_parser("down", help="Terminate all (or selected) pods in a fleet")

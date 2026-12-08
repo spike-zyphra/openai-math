@@ -173,6 +173,8 @@ def cmd_run_suite(args: argparse.Namespace) -> None:
         suite_parts.extend(["--sync-gcs", args.sync_gcs])
     if args.idle_kill_minutes is not None:
         suite_parts.extend(["--idle-kill-minutes", str(args.idle_kill_minutes)])
+    if args.max_runtime_hours is not None:
+        suite_parts.extend(["--max-runtime-hours", str(args.max_runtime_hours)])
     if args.extra_args:
         suite_parts.extend(["--extra-args", args.extra_args])
 
@@ -381,6 +383,12 @@ def main() -> None:
         type=int,
         default=15,
         help="Stop runner after N idle minutes (<5%% CPU and no output changes; 0 disables)",
+    )
+    p_run.add_argument(
+        "--max-runtime-hours",
+        type=float,
+        default=None,
+        help="Optional hard wall-clock ceiling in hours (0 disables)",
     )
     p_run.add_argument(
         "--kernel-keepalive",

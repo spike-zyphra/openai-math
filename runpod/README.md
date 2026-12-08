@@ -45,18 +45,21 @@ uv run runpod/fleet.py plan \
   --shards-index /path/to/shards.txt
 ```
 
-Launch the build fleet:
+Launch the build fleet (defaults to a 12-hour hard max runtime via
+`--max-runtime-hours 12`):
 
 ```bash
 uv run runpod/fleet.py up \
   --name oai-build --workers 6 --mode build \
+  --max-runtime-hours 12 \
   --bucket "$B2_BUCKET" \
   --shards-index /path/to/shards.txt \
   --repo-url <openai-math-git-url> \
   --repo-ref <branch-or-sha>
 ```
 
-Monitor progress, live B2 counts, and auto-terminate finished pods:
+Monitor progress, live B2 counts, and auto-terminate finished pods (or all pods
+once the fleet's `deadline_at` passes):
 
 ```bash
 uv run runpod/fleet.py status \

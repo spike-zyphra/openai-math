@@ -9,7 +9,8 @@
 #     [--timeout SEC] [--shard-size N] [--build-batch-size N] \
 #     [--worker-index I/N] [--out DIR] [--presigned-manifest PATH] \
 #     [--sync-dir DIR] [--sync-gcs gs://bucket/prefix] [--sync-interval SEC] \
-#     [--idle-kill-minutes N] [--idle-cpu-pct PCT] [--extra-args "..."]
+#     [--idle-kill-minutes N] [--idle-cpu-pct PCT] [--max-runtime-hours H] \
+#     [--extra-args "..."]
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -28,6 +29,7 @@ sync_gcs=""
 sync_interval=300
 idle_kill_minutes="${DEFAULT_IDLE_KILL_MINUTES:-0}"
 idle_cpu_pct=5
+max_runtime_hours="${DEFAULT_MAX_RUNTIME_HOURS:-0}"
 extra_args=""
 
 while [[ $# -gt 0 ]]; do
@@ -46,6 +48,7 @@ while [[ $# -gt 0 ]]; do
     --sync-interval) sync_interval="$2"; shift 2 ;;
     --idle-kill-minutes) idle_kill_minutes="$2"; shift 2 ;;
     --idle-cpu-pct) idle_cpu_pct="$2"; shift 2 ;;
+    --max-runtime-hours) max_runtime_hours="$2"; shift 2 ;;
     --extra-args) extra_args="$2"; shift 2 ;;
     -h|--help)
       sed -n '2,13p' "$0"
@@ -161,18 +164,58 @@ cpu_busy_pct() {
 }
 
 main_pid="$$"
+child_pid=""
 watchdog_pid=""
 sync_bg_pid=""
+timeout_pid=""
+
+kill_active_child() {
+  if [[ -n "$child_pid" ]]; then
+    pkill -TERM -P "$child_pid" 2>/dev/null || true
+    kill -TERM "$child_pid" 2>/dev/null || true
+    sleep 3
+    pkill -KILL -P "$child_pid" 2>/dev/null || true
+    kill -KILL "$child_pid" 2>/dev/null || true
+    child_pid=""
+  fi
+}
+
+on_term() {
+  kill_active_child
+  exit 124
+}
 
 cleanup() {
+  kill_active_child
+  if [[ -n "$timeout_pid" ]]; then
+    pkill -TERM -P "$timeout_pid" 2>/dev/null || true
+    kill "$timeout_pid" 2>/dev/null || true
+  fi
   if [[ -n "$watchdog_pid" ]]; then
+    pkill -TERM -P "$watchdog_pid" 2>/dev/null || true
     kill "$watchdog_pid" 2>/dev/null || true
   fi
   if [[ -n "$sync_bg_pid" ]]; then
+    pkill -TERM -P "$sync_bg_pid" 2>/dev/null || true
     kill "$sync_bg_pid" 2>/dev/null || true
   fi
 }
+trap on_term TERM
 trap cleanup EXIT
+
+max_runtime_sec="$("$helper_python" -c "h=float('$max_runtime_hours'); print(int(h*3600) if h > 0 else 0)")"
+if (( max_runtime_sec > 0 )); then
+  (
+    sleep "$max_runtime_sec"
+    if kill -0 "$main_pid" 2>/dev/null; then
+      echo "[timeout] max runtime (${max_runtime_hours}h) reached; flushing and stopping runner." >&2
+      date -u +"%Y-%m-%dT%H:%M:%SZ max_runtime_reached (${max_runtime_hours}h)" > "$out_dir/.max_runtime_reached"
+      sync_up_dir "$out_dir" ""
+      kill -TERM "$main_pid" 2>/dev/null || true
+    fi
+  ) &
+  timeout_pid="$!"
+fi
 
 if (( idle_kill_minutes > 0 )) && [[ -r /proc/stat ]]; then
   (
@@ -278,7 +321,7 @@ else
 fi
 
 assigned_total="${#assigned_shards[@]}"
-echo "[run_suite] Suite: $total total shards ($assigned_total assigned to worker $worker_idx/$worker_total), concurrency=$concurrency, timeout=${timeout_sec}s, build_only=$build_only, manifest=${presigned_manifest:-none} (${manifest_mode:-n/a}), sync_dir=${sync_dir:-none}, sync_gcs=${sync_gcs:-none}, idle_kill=${idle_kill_minutes}m"
+echo "[run_suite] Suite: $total total shards ($assigned_total assigned to worker $worker_idx/$worker_total), concurrency=$concurrency, timeout=${timeout_sec}s, build_only=$build_only, manifest=${presigned_manifest:-none} (${manifest_mode:-n/a}), sync_dir=${sync_dir:-none}, sync_gcs=${sync_gcs:-none}, idle_kill=${idle_kill_minutes}m, max_runtime=${max_runtime_hours}h"
 
 pushed_file="$out_dir/pushed-subjects.txt"
 ran=0
@@ -420,8 +463,10 @@ for i in "${!assigned_shards[@]}"; do
   fi
 
   echo "[run_suite] ($((i + 1))/$assigned_total) Running $shard_name -> $shard_out (build_only=$build_only, skip_build=$subject_skip_build)"
+  # Run in background + wait so SIGTERM traps (max-runtime / idle watchdog)
+  # interrupt an active shard immediately instead of queuing until shard exit.
   # shellcheck disable=SC2086
-  if "$runner_python" "$repo_root/scripts/extract_shard.py" \
+  "$runner_python" "$repo_root/scripts/extract_shard.py" \
     --lean-dir "$repo_root/lean" \
     --shard "$shard" \
     --out "$shard_out" \
@@ -430,7 +475,12 @@ for i in "${!assigned_shards[@]}"; do
     --build-batch-size "$build_batch_size" \
     --resume \
     "${mode_flags[@]}" \
-    $extra_args; then
+    $extra_args &
+  child_pid="$!"
+  shard_rc=0
+  wait "$child_pid" || shard_rc=$?
+  child_pid=""
+  if (( shard_rc == 0 )); then
     if [[ -n "$presigned_manifest" ]] && (( build_only == 0 )) && [[ "$manifest_mode" == "extract" || "$manifest_mode" == "both" ]]; then
       if ! "$helper_python" "$repo_root/scripts/subject_cache.py" push-shard \
         --shard-out "$shard_out" \
