@@ -20,6 +20,12 @@ from pathlib import Path
 BASE_URL = "https://api.runpod.io/v2"
 
 
+class RunPodAPIError(RuntimeError):
+    def __init__(self, status_code: int, method: str, path: str, body: str) -> None:
+        self.status_code = status_code
+        super().__init__(f"RunPod API {method} {path} HTTP {status_code}: {body[:600]}")
+
+
 def get_api_key() -> str:
     key = os.environ.get("RUNPOD_CPU_API_KEY") or os.environ.get("RUNPOD_API_KEY")
     if not key:
@@ -52,7 +58,7 @@ def api(
             return json.loads(raw) if raw.strip() else {}
     except urllib.error.HTTPError as err:
         text = err.read().decode("utf-8", errors="replace")
-        sys.exit(f"RunPod API {method} {path} HTTP {err.code}: {text[:600]}")
+        raise RunPodAPIError(err.code, method, path, text) from err
 
 
 def ssh_command(pod: dict) -> list[str] | None:
@@ -280,14 +286,17 @@ def main() -> None:
 
     args = parser.parse_args()
     api_key = get_api_key()
-    if args.cmd == "ls":
-        cmd_ls(api_key, args)
-    elif args.cmd == "up":
-        cmd_up(api_key, args)
-    elif args.cmd == "ssh":
-        cmd_ssh(api_key, args)
-    elif args.cmd == "down":
-        cmd_down(api_key, args)
+    try:
+        if args.cmd == "ls":
+            cmd_ls(api_key, args)
+        elif args.cmd == "up":
+            cmd_up(api_key, args)
+        elif args.cmd == "ssh":
+            cmd_ssh(api_key, args)
+        elif args.cmd == "down":
+            cmd_down(api_key, args)
+    except RunPodAPIError as err:
+        sys.exit(str(err))
 
 
 if __name__ == "__main__":
