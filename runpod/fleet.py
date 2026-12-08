@@ -388,7 +388,6 @@ def cmd_up(args: argparse.Namespace) -> None:
         print("All work is already cached/extracted in B2; no pods needed.")
         return
 
-    workers: list[FleetWorker] = []
     now = datetime.now(UTC)
     deadline_at = (
         (now + timedelta(hours=args.max_runtime_hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -406,7 +405,7 @@ def cmd_up(args: argparse.Namespace) -> None:
         created_at=now.strftime("%Y-%m-%dT%H:%M:%SZ"),
         max_runtime_hours=args.max_runtime_hours,
         deadline_at=deadline_at,
-        workers=workers,
+        workers=[],
     )
 
     # Create pods and persist state immediately after each creation so partial
@@ -445,7 +444,7 @@ def cmd_up(args: argparse.Namespace) -> None:
             tmux_session="suite",
             out_dir=out_dir,
         )
-        workers.append(worker)
+        state.workers.append(worker)
         save_state(state, state_path)
         print(
             f"Created {pod_name} ({pod_id}, {flavor}-{args.vcpu}, "
@@ -454,7 +453,7 @@ def cmd_up(args: argparse.Namespace) -> None:
         )
 
     errors: list[str] = []
-    with ThreadPoolExecutor(max_workers=len(workers)) as pool:
+    with ThreadPoolExecutor(max_workers=len(state.workers)) as pool:
         futs = {
             pool.submit(
                 bootstrap_and_launch_worker,
@@ -463,7 +462,7 @@ def cmd_up(args: argparse.Namespace) -> None:
                 args=args,
                 log_dir=log_dir,
             ): w
-            for w in workers
+            for w in state.workers
         }
         for fut in as_completed(futs):
             w = futs[fut]
@@ -640,9 +639,10 @@ def cmd_status(args: argparse.Namespace) -> None:
             ext_keys = list_prefix_keys(
                 s3, state.bucket, f"lean-extract/{state.prefix}/shards/"
             )
+            subj_count = sum(1 for k in subj_keys if k.endswith(".tar.zst"))
+            ext_count = sum(1 for k in ext_keys if k.endswith(".tar.zst"))
             print(
-                f"B2 live: {len(subj_keys)} cached subjects, "
-                f"{len(ext_keys)} extracted shards"
+                f"B2 live: {subj_count} cached subjects, {ext_count} extracted shards"
             )
         except (OSError, BotoCoreError, ClientError) as exc:
             print(f"B2 listing skipped: {exc}", file=sys.stderr)
