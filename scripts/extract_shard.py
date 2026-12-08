@@ -3,16 +3,16 @@
 
 Runs inside a Python environment with `maxtac` installed (e.g. a zetaproof venv).
 Builds only the modules in the shard (in small batches to respect Linux
-`vm.max_map_count`), then extracts `ProofRecord`s directly against the local
-bootstrapped `lean/` checkout using a local `LeanProcessPool` (`ForkServer` on
-Linux x86_64) to share preloaded imports via copy-on-write and avoid `maxtac`'s
-default full-repo `lake build` over all 189k `OAI` files.
+`vm.max_map_count`), then extracts `ProofRecord`s using `concurrency` parallel
+workers. Each file runs both `source_header_async` and `extract_source` in a
+single `LeanProcess` (`send_source_async` loads the file's imports once),
+avoiding per-header pool serialization and duplicate Lean startups.
 
 Usage:
   python scripts/extract_shard.py \\
     --shard shards/shard-00000-ModelTheory.jsonl \\
     --out out/shard-00000 \\
-    --concurrency 2 --timeout 300
+    --concurrency 8 --timeout 180
 """
 
 from __future__ import annotations
@@ -35,16 +35,12 @@ from maxtac.records import (
     ReplayProof,
     extract_source,
     replay_proof,
-    source_header,
 )
-from maxtac.repl_adapter.data import ModuleHeader
 from maxtac.repl_adapter.interaction import (
     LeanInteractionException,
-    LeanProcessException,
+    LeanProcess,
     LeanRequestTimeout,
-    TimeoutReason,
 )
-from maxtac.repl_adapter.process_pool import LeanProcessPool
 
 DEFAULT_REPO_URL = "https://github.com/openai/math.git"
 logger = logging.getLogger(__name__)
@@ -54,34 +50,6 @@ def git_rev(repo_root: Path) -> str:
     return subprocess.check_output(
         ["git", "-C", str(repo_root), "rev-parse", "HEAD"], text=True
     ).strip()
-
-
-def canonical_header(source: str) -> str:
-    """Strip Lean comments and collapse whitespace so identical imports share one ForkServer."""
-    out: list[str] = []
-    i, n, depth = 0, len(source), 0
-    while i < n:
-        if depth > 0:
-            if source[i : i + 2] == "/-":
-                depth += 1
-                i += 2
-            elif source[i : i + 2] == "-/":
-                depth -= 1
-                i += 2
-            else:
-                i += 1
-        elif source[i : i + 2] == "/-":
-            depth = 1
-            i += 2
-        elif source[i : i + 2] == "--":
-            newline = source.find("\n", i + 2)
-            i = n if newline == -1 else newline
-        else:
-            out.append(source[i])
-            i += 1
-    lines = [" ".join(line.split()) for line in "".join(out).splitlines()]
-    kept = [line for line in lines if line]
-    return "\n".join(kept) + "\n" if kept else ""
 
 
 def build_modules(
@@ -125,112 +93,12 @@ def build_modules(
     return failed
 
 
-class LocalPoolCache:
-    """Refcounted local `LeanProcessPool` cache keyed by canonical import header.
-
-    Never evicts a pool while tasks hold leases on it; when `max_pools` pools
-    are active for other headers, callers wait until an idle pool can be evicted.
-    """
-
-    def __init__(
-        self,
-        repl: Path,
-        lean_dir: Path,
-        max_processes: int,
-        timeout: float,
-        *,
-        preload: bool,
-        max_pools: int = 1,
-        rss_hard_limit: int | None = None,
-    ):
-        self.repl = repl
-        self.lean_dir = lean_dir
-        self.max_processes = max_processes
-        self.timeout = timeout
-        self.preload = preload
-        self.max_pools = max_pools
-        self.rss_hard_limit = rss_hard_limit
-        self._pools: dict[str, LeanProcessPool] = {}
-        self._leases: dict[str, int] = {}
-        self._cond = asyncio.Condition()
-
-    async def acquire_pool(self, header: ModuleHeader) -> tuple[str, LeanProcessPool]:
-        key = canonical_header(header.source)
-        async with self._cond:
-            while True:
-                pool = self._pools.get(key)
-                if pool is not None:
-                    self._leases[key] = self._leases.get(key, 0) + 1
-                    return key, pool
-                if len(self._pools) < self.max_pools:
-                    break
-                idle_key = next(
-                    (k for k in self._pools if self._leases.get(k, 0) == 0), None
-                )
-                if idle_key is not None:
-                    evicted = self._pools.pop(idle_key)
-                    self._leases.pop(idle_key, None)
-                    await evicted.shutdown_async()
-                    break
-                await self._cond.wait()
-
-            normalized = ModuleHeader(source=key)
-            init_timeout = min(self.timeout, 120.0)
-
-            async def init_fresh(process):
-                resp = await process.send_command_async(key, timeout=init_timeout)
-                errors = [
-                    str(m.get("data", m))
-                    for m in resp.get("messages", [])
-                    if m.get("severity") == "error"
-                ]
-                if errors:
-                    raise LeanProcessException("\n".join(errors))
-
-            pool = LeanProcessPool(
-                self.repl,
-                self.lean_dir,
-                self.max_processes,
-                env_setup_async=None if self.preload else init_fresh,
-                preload_imports=normalized if self.preload else None,
-                preload_workers=1,
-                initialization_timeout=init_timeout,
-                rss_hard_limit=self.rss_hard_limit
-                if platform.system() == "Linux"
-                else None,
-                lease_timeout=self.timeout + init_timeout + 60.0,
-                spawn_concurrency_limit=self.max_processes,
-            )
-            try:
-                await pool.start_async()
-            except BaseException:
-                await asyncio.shield(pool.shutdown_async())
-                self._cond.notify_all()
-                raise
-            self._pools[key] = pool
-            self._leases[key] = 1
-            return key, pool
-
-    async def release_pool(self, key: str) -> None:
-        async with self._cond:
-            if key in self._leases:
-                self._leases[key] = max(0, self._leases[key] - 1)
-            self._cond.notify_all()
-
-    async def aclose(self) -> None:
-        pools = list(self._pools.values())
-        self._pools.clear()
-        self._leases.clear()
-        for pool in pools:
-            await pool.shutdown_async()
-
-
-async def extract_file_local(
+async def extract_file_with_process(
     path: Path,
     *,
     lean_dir: Path,
     repl: Path,
-    pool_cache: LocalPoolCache,
+    process: LeanProcess,
     identity: LeanProject,
     commit: str,
     module_name: str,
@@ -239,54 +107,40 @@ async def extract_file_local(
 ) -> ProofRecord:
     source = path.read_text()
     relative = path.relative_to(lean_dir)
-    imports = await source_header(
-        source, repl=repl, project=lean_dir, timeout=min(timeout, 120.0)
-    )
-    pool_key, pool = await pool_cache.acquire_pool(imports)
-    try:
-        async with asyncio.timeout(timeout):
-            entry = await pool.acquire_async(timeout=min(timeout, 120.0))
-            if entry is None:
-                raise LeanRequestTimeout(TimeoutReason.ACQUISITION)
-            async with entry:
-                process = entry.process
-                assert process is not None
-                proofs = await extract_source(
-                    source,
-                    repl=repl,
-                    project=lean_dir,
-                    module_name=module_name,
-                    options={"autoImplicit": False},
-                    timeout=timeout,
-                    process=process,
-                    verify=not replay,
-                )
-                accepted: list[ReplayProof] = []
-                for proof in proofs:
-                    if proof.kind != "tactic":
-                        continue
-                    if replay:
-                        try:
-                            await replay_proof(
-                                source,
-                                proof,
-                                repl=repl,
-                                project=lean_dir,
-                                timeout=timeout,
-                                process=process,
-                            )
-                        except (
-                            LeanInteractionException,
-                            ReplayError,
-                            LeanRequestTimeout,
-                        ) as error:
-                            logger.warning(
-                                "Rejected %s:%s: %s", path, proof.range[0], error
-                            )
-                            continue
-                    accepted.append(ReplayProof.model_validate(proof.model_dump()))
-    finally:
-        await asyncio.shield(pool_cache.release_pool(pool_key))
+    async with asyncio.timeout(timeout):
+        imports = await process.source_header_async(source, timeout=min(timeout, 120.0))
+        proofs = await extract_source(
+            source,
+            repl=repl,
+            project=lean_dir,
+            module_name=module_name,
+            options={"autoImplicit": False},
+            timeout=timeout,
+            process=process,
+            verify=not replay,
+        )
+        accepted: list[ReplayProof] = []
+        for proof in proofs:
+            if proof.kind != "tactic":
+                continue
+            if replay:
+                try:
+                    await replay_proof(
+                        source,
+                        proof,
+                        repl=repl,
+                        project=lean_dir,
+                        timeout=timeout,
+                        process=process,
+                    )
+                except (
+                    LeanInteractionException,
+                    ReplayError,
+                    LeanRequestTimeout,
+                ) as error:
+                    logger.warning("Rejected %s:%s: %s", path, proof.range[0], error)
+                    continue
+            accepted.append(ReplayProof.model_validate(proof.model_dump()))
     return ProofRecord(
         project=identity,
         commit=commit,
@@ -310,7 +164,6 @@ async def extract_all(
     timeout: float,
     replay: bool,
     resume: bool,
-    preload: bool,
     rss_hard_limit: int | None,
     build_failures: dict[str, str] | None = None,
 ) -> None:
@@ -340,34 +193,80 @@ async def extract_all(
         cache_get=True,
     )
     repl = build.repl_path()
-    pool_cache = LocalPoolCache(
-        repl,
-        lean_dir,
-        concurrency,
-        timeout,
-        preload=preload,
-        rss_hard_limit=rss_hard_limit,
-    )
-    sem = asyncio.Semaphore(concurrency)
+    effective_rss_limit = rss_hard_limit if platform.system() == "Linux" else None
+    queue: asyncio.Queue[dict[str, str]] = asyncio.Queue()
+    for entry in pending:
+        queue.put_nowait(entry)
+
     ok_count = len(done_paths)
     fail_count = 0
     t0 = time.monotonic()
 
     rec_mode = "a" if resume else "w"
-    try:
-        with (
-            records_path.open(rec_mode) as rec_out,
-            failures_path.open("w") as fail_out,
-        ):
-            for entry in entries:
-                mod = entry["module"]
-                if mod in build_failures and entry["path"] not in done_paths:
+    with (
+        records_path.open(rec_mode) as rec_out,
+        failures_path.open("w") as fail_out,
+    ):
+        for entry in entries:
+            mod = entry["module"]
+            if mod in build_failures and entry["path"] not in done_paths:
+                fail_out.write(
+                    json.dumps(
+                        {
+                            "path": entry["path"],
+                            "module": mod,
+                            "error": f"BuildError: {build_failures[mod]}",
+                        }
+                    )
+                    + "\n"
+                )
+                fail_out.flush()
+                fail_count += 1
+
+        async def worker() -> None:
+            nonlocal ok_count, fail_count, proofs_count
+            while True:
+                try:
+                    entry = queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+                rel_path = entry["path"]
+                module_name = entry["module"]
+                try:
+                    async with LeanProcess(
+                        repl,
+                        lean_dir,
+                        rss_hard_limit=effective_rss_limit,
+                    ) as process:
+                        record = await extract_file_with_process(
+                            lean_dir / rel_path,
+                            lean_dir=lean_dir,
+                            repl=repl,
+                            process=process,
+                            identity=identity,
+                            commit=commit,
+                            module_name=module_name,
+                            timeout=timeout,
+                            replay=replay,
+                        )
+                    rec_out.write(record.model_dump_json() + "\n")
+                    rec_out.flush()
+                    ok_count += 1
+                    proofs_count += len(record.proofs)
+                except BaseException as exc:
+                    task = asyncio.current_task()
+                    if isinstance(exc, (KeyboardInterrupt, SystemExit)) or (
+                        isinstance(exc, asyncio.CancelledError)
+                        and task is not None
+                        and task.cancelling() > 0
+                    ):
+                        raise
                     fail_out.write(
                         json.dumps(
                             {
-                                "path": entry["path"],
-                                "module": mod,
-                                "error": f"BuildError: {build_failures[mod]}",
+                                "path": rel_path,
+                                "module": module_name,
+                                "error": f"{type(exc).__name__}: {exc}",
                             }
                         )
                         + "\n"
@@ -375,51 +274,8 @@ async def extract_all(
                     fail_out.flush()
                     fail_count += 1
 
-            async def one(entry: dict[str, str]) -> None:
-                nonlocal ok_count, fail_count, proofs_count
-                rel_path = entry["path"]
-                module_name = entry["module"]
-                async with sem:
-                    try:
-                        record = await extract_file_local(
-                            lean_dir / rel_path,
-                            lean_dir=lean_dir,
-                            repl=repl,
-                            pool_cache=pool_cache,
-                            identity=identity,
-                            commit=commit,
-                            module_name=module_name,
-                            timeout=timeout,
-                            replay=replay,
-                        )
-                        rec_out.write(record.model_dump_json() + "\n")
-                        rec_out.flush()
-                        ok_count += 1
-                        proofs_count += len(record.proofs)
-                    except BaseException as exc:
-                        task = asyncio.current_task()
-                        if isinstance(exc, (KeyboardInterrupt, SystemExit)) or (
-                            isinstance(exc, asyncio.CancelledError)
-                            and task is not None
-                            and task.cancelling() > 0
-                        ):
-                            raise
-                        fail_out.write(
-                            json.dumps(
-                                {
-                                    "path": rel_path,
-                                    "module": module_name,
-                                    "error": f"{type(exc).__name__}: {exc}",
-                                }
-                            )
-                            + "\n"
-                        )
-                        fail_out.flush()
-                        fail_count += 1
-
-            await asyncio.gather(*(one(e) for e in pending))
-    finally:
-        await pool_cache.aclose()
+        num_workers = min(concurrency, len(pending)) if pending else 0
+        await asyncio.gather(*(worker() for _ in range(num_workers)))
 
     elapsed = time.monotonic() - t0
     summary = {
@@ -458,11 +314,6 @@ def main() -> None:
         "--resume", action="store_true", help="Skip paths already in records.jsonl"
     )
     parser.add_argument(
-        "--no-preload",
-        action="store_true",
-        help="Disable ForkServer preload (use fresh Lean processes)",
-    )
-    parser.add_argument(
         "--max-memory-gb",
         type=float,
         default=None,
@@ -491,11 +342,6 @@ def main() -> None:
             args.lean_dir, [e["module"] for e in entries], args.build_batch_size
         )
 
-    preload = (
-        not args.no_preload
-        and platform.system() == "Linux"
-        and platform.machine() == "x86_64"
-    )
     rss_hard_limit = (
         int(args.max_memory_gb * 1024**3) if args.max_memory_gb is not None else None
     )
@@ -511,7 +357,6 @@ def main() -> None:
             timeout=args.timeout,
             replay=args.replay,
             resume=args.resume,
-            preload=preload,
             rss_hard_limit=rss_hard_limit,
             build_failures=build_failures,
         )

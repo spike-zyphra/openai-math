@@ -62,8 +62,7 @@ export LEAN_NUM_THREADS=1
 export PYTHONUNBUFFERED=1
 
 if [[ -z "$concurrency" ]]; then
-  cpus="$(nproc 2>/dev/null || echo 8)"
-  concurrency=$(( cpus < 4 ? cpus : 4 ))
+  concurrency="$(nproc 2>/dev/null || echo 8)"
 fi
 
 if [[ -z "$out_dir" ]]; then

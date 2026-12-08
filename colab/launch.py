@@ -304,7 +304,7 @@ def main() -> None:
     )
     p_run.add_argument("session", help="Colab session name")
     p_run.add_argument("--probe", action="store_true", help="Run probe_suite.py")
-    p_run.add_argument("--concurrency", type=int, default=4, help="Lean workers")
+    p_run.add_argument("--concurrency", type=int, default=8, help="Lean workers")
     p_run.add_argument("--timeout", type=int, default=180, help="Per-file timeout (s)")
     p_run.add_argument("--worker-index", default=None, help="Shard slice I/N (1-based)")
     p_run.add_argument(
