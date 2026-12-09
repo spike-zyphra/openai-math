@@ -87,11 +87,21 @@ def _run_lake_build(
         return -1, f"Timed out after {int(timeout or 0)}s"
 
 
+def _default_build_jobs() -> int:
+    """Return container-safe Lake job count (avoids 192-core host fork storms)."""
+    try:
+        cpus = len(os.sched_getaffinity(0))
+    except AttributeError:
+        cpus = os.cpu_count() or 8
+    return min(cpus, 24) if cpus > 16 else max(cpus, 1)
+
+
 def build_modules(
     lean_dir: Path,
     modules: list[str],
     batch_size: int,
     build_timeout: float = 600.0,
+    build_jobs: int | None = None,
 ) -> dict[str, str]:
     """Compile shard modules in parallel batches with binary-split fallback.
 
@@ -105,8 +115,10 @@ def build_modules(
         return {}
     env = dict(os.environ)
     env.setdefault("GLIBC_TUNABLES", "glibc.malloc.mmap_max=0:glibc.malloc.arena_max=1")
-    # Unset LEAN_NUM_THREADS so Lake's own Lean task scheduler runs parallel jobs.
-    env.pop("LEAN_NUM_THREADS", None)
+    # Cap Lake's Lean task scheduler to container-safe parallelism (unsetting
+    # LEAN_NUM_THREADS on 192-core hosts lets Lake spawn 192 lean procs and thrash RAM).
+    jobs = build_jobs if build_jobs and build_jobs > 0 else _default_build_jobs()
+    env["LEAN_NUM_THREADS"] = str(jobs)
     failed: dict[str, str] = {}
 
     def _build_batch(batch: list[str]) -> None:
@@ -378,6 +390,12 @@ def main() -> None:
         help="Per-module lake build timeout in seconds (0 disables; default: 600)",
     )
     parser.add_argument(
+        "--build-jobs",
+        type=int,
+        default=None,
+        help="Max concurrent Lake build jobs (default: min(cpuset, 24))",
+    )
+    parser.add_argument(
         "--skip-build", action="store_true", help="Skip `lake build` before extraction"
     )
     parser.add_argument(
@@ -422,6 +440,7 @@ def main() -> None:
             [e["module"] for e in entries],
             args.build_batch_size,
             build_timeout=args.build_timeout,
+            build_jobs=args.build_jobs,
         )
     if args.build_only:
         args.out.mkdir(parents=True, exist_ok=True)
