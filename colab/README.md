@@ -1,7 +1,8 @@
-# Google Colab CPU Launch Scripts
+# Google Colab Launch Scripts
 
 Portable scripts for provisioning, bootstrapping, and running `openai-math`
-Lean extraction on Google Colab High-RAM CPU runtimes via `google-colab-cli`.
+Lean extraction on Google Colab CPU, GPU, and TPU runtimes via
+`google-colab-cli`.
 
 ## Prerequisites
 
@@ -10,16 +11,47 @@ Lean extraction on Google Colab High-RAM CPU runtimes via `google-colab-cli`.
 - Have an SSH key loaded in your local SSH agent for `ssh -A` private repo
   clones (pass `-i <path>` if your key is not `~/.ssh/id_ed25519`).
 
-## Verified High-RAM CPU Specs
+## Verified Runtime Shapes & Allocation Wait Times
 
-| shape                | vCPU |    RAM | disk   | burn rate  |
-| -------------------- | ---: | -----: | -----: | ---------: |
-| CPU (`--high-mem`)   |    8 | 50 GiB | 226 GB | 0.26 CU/hr |
+Measured live across two Colab Pro+ accounts (each capped at `3` concurrent
+sessions; a 4th request returns `HTTP 412 Precondition Failed`):
+
+| shape                | flag                      | vCPU | CPU model        |    RAM |   disk | burn rate   | vCPU/CU | observed wait / status     |
+| -------------------- | ------------------------- | ---: | ---------------- | -----: | -----: | ----------: | ------: | -------------------------- |
+| CPU (`--high-mem`)   | `--high-mem`              |    8 | Intel Xeon 2.2G  | 51 GiB | 243 GB |  0.26 CU/hr |    30.8 | `2.5–3.7s` (19/19 ok)      |
+| TPU `v5e-1`          | `--tpu V5E1`              |   24 | AMD EPYC 7B13    | 47 GiB | 242 GB |  3.43 CU/hr |     7.0 | `~35–70s` (3/4 ok; 1x 503) |
+| GPU `L4`             | `--gpu L4`                |   12 | Intel Xeon 2.2G  | 53 GiB | 253 GB |  2.73 CU/hr |     4.4 | `3.6–43.6s` (2/2 ok)       |
+| GPU `A100` (hm)      | `--gpu A100 --high-mem`   |   12 | Intel Xeon 2.2G  | 167 GiB| 253 GB | 13.10 CU/hr |     0.9 | `30.2s` (1/2 ok; 1x 503)   |
+| GPU `G4`             | `--gpu G4`                |    — | unavailable      |      — |      — |           — |       — | `HTTP 503` (~30s)          |
+| GPU `H100`           | `--gpu H100`              |    — | unavailable      |      — |      — |           — |       — | `HTTP 503` (~30s)          |
+| TPU `v6e-1`          | `--tpu V6E1`              |    — | unavailable      |      — |      — |           — |       — | timeout (`>120s`, 4x fail) |
+
+### Sizing & Provisioning Notes
+
+- **Best CPU throughput per CU**: Lean compilation and `maxtac` extraction are
+  CPU- and RAM-bound. TPU `v5e-1` provides `3x` the vCPUs of High-RAM CPU (on
+  faster AMD EPYC 7B13 cores) and `2x` the vCPUs of `L4`/`A100` at `3.43 CU/hr`.
+  At least two concurrent `v5e-1` runtimes work on one account.
+- **Avoid short allocation timeouts on TPUs**: `v5e-1` takes `~35–70s` to
+  allocate. Export `COLAB_CLI_REQUEST_TIMEOUT=120` before `colab new --tpu V5E1`.
+  Interrupting a slow allocation can leave an untracked `[?]` assignment on the
+  backend; check `colab sessions` and release it with `colab stop -s <endpoint>`.
+- **Recommended concurrency flags**:
+  - CPU (`--high-mem`): `--concurrency 8 --extra-args "--build-jobs 4"`
+  - GPU `L4`: `--concurrency 12 --extra-args "--build-jobs 4"`
+  - TPU `v5e-1`: `--concurrency 20 --extra-args "--build-jobs 5"`
+- **Multi-account sharding**: Larger shapes do not raise the 3-session cap per
+  account. To span multiple accounts without duplicate work, mint `N`-way
+  disjoint manifests (`--all-workers N`, e.g. `6` across two 3-slot accounts).
 
 ## 1. Provision Worker(s)
 
 ```bash
+# High-RAM CPU (lowest CU cost, 8 vCPU each):
 uv run colab/launch.py up --prefix oai --workers 3 --high-mem
+
+# TPU v5e-1 (3x vCPU throughput, 24 AMD EPYC vCPU each):
+COLAB_CLI_REQUEST_TIMEOUT=120 uv run colab/launch.py up --prefix oai --workers 3 --tpu V5E1
 ```
 
 ## 2. Bootstrap Each Worker
