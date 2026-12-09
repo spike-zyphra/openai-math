@@ -23,6 +23,7 @@ import json
 import logging
 import os
 import platform
+import signal
 import subprocess
 import time
 from pathlib import Path
@@ -54,13 +55,50 @@ def module_olean_path(lean_dir: Path, module: str) -> Path:
     )
 
 
+def _run_lake_build(
+    lean_dir: Path, modules: list[str], env: dict[str, str], timeout: float | None
+) -> tuple[int, str]:
+    """Run `lake build` in its own process group so timeouts reap child `lean` procs."""
+    proc = subprocess.Popen(
+        ["lake", "build", *modules],
+        cwd=lean_dir,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+        return proc.returncode, (stderr or stdout).strip()[-1000:]
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.communicate()
+        return -1, f"Timed out after {int(timeout or 0)}s"
+
+
 def build_modules(
-    lean_dir: Path, modules: list[str], batch_size: int
+    lean_dir: Path,
+    modules: list[str],
+    batch_size: int,
+    build_timeout: float = 600.0,
 ) -> dict[str, str]:
     """Compile shard modules in parallel batches with binary-split fallback.
 
     Skips modules whose `.olean` already exists on disk (e.g. from a procedural
-    cache). Returns `{module: stderr}` for any modules that fail to build.
+    cache). Bounds each single-module build to `build_timeout` seconds (0
+    disables) so one runaway Lean elaboration cannot stall a worker forever.
+    Returns `{module: stderr}` for any modules that fail to build.
     """
     missing = [m for m in modules if not module_olean_path(lean_dir, m).exists()]
     if not missing:
@@ -72,22 +110,34 @@ def build_modules(
     failed: dict[str, str] = {}
 
     def _build_batch(batch: list[str]) -> None:
-        proc = subprocess.run(
-            ["lake", "build", *batch],
-            cwd=lean_dir,
-            env=env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if proc.returncode == 0:
+        remaining = [m for m in batch if not module_olean_path(lean_dir, m).exists()]
+        if not remaining:
             return
-        if len(batch) == 1:
-            failed[batch[0]] = (proc.stderr or proc.stdout).strip()[-1000:]
+        if build_timeout > 0:
+            batch_timeout: float | None = (
+                build_timeout if len(remaining) == 1 else max(build_timeout * 3, 1800.0)
+            )
+        else:
+            batch_timeout = None
+
+        rc, err_msg = _run_lake_build(lean_dir, remaining, env, batch_timeout)
+        if rc == 0:
             return
-        mid = len(batch) // 2
-        _build_batch(batch[:mid])
-        _build_batch(batch[mid:])
+
+        still_missing = [
+            m for m in remaining if not module_olean_path(lean_dir, m).exists()
+        ]
+        if not still_missing:
+            return
+        if len(still_missing) == 1:
+            if len(remaining) == 1:
+                failed[still_missing[0]] = err_msg
+            else:
+                _build_batch(still_missing)
+            return
+        mid = len(still_missing) // 2
+        _build_batch(still_missing[:mid])
+        _build_batch(still_missing[mid:])
 
     for start in range(0, len(missing), batch_size):
         _build_batch(missing[start : start + batch_size])
@@ -322,6 +372,12 @@ def main() -> None:
     parser.add_argument("--timeout", type=float, default=180.0)
     parser.add_argument("--build-batch-size", type=int, default=250)
     parser.add_argument(
+        "--build-timeout",
+        type=float,
+        default=600.0,
+        help="Per-module lake build timeout in seconds (0 disables; default: 600)",
+    )
+    parser.add_argument(
         "--skip-build", action="store_true", help="Skip `lake build` before extraction"
     )
     parser.add_argument(
@@ -362,7 +418,10 @@ def main() -> None:
     t_build = time.monotonic()
     if not args.skip_build and entries:
         build_failures = build_modules(
-            args.lean_dir, [e["module"] for e in entries], args.build_batch_size
+            args.lean_dir,
+            [e["module"] for e in entries],
+            args.build_batch_size,
+            build_timeout=args.build_timeout,
         )
     if args.build_only:
         args.out.mkdir(parents=True, exist_ok=True)
