@@ -305,11 +305,11 @@ def build_manifest(
             for k in range(1, MAX_SUBJECT_PARTS + 1)
         ]
 
-    for subj in subjects:
-        if subj not in existing_subjects:
-            pkeys = existing_state.partial_keys.get(subj) or []
-            if pkeys:
-                partial_subjects_get[subj] = [presign("get_object", k) for k in pkeys]
+    # Presign all available partial/ snapshots for uncached subjects (both
+    # assigned subjects and cross-subject OAI.* imports they may depend on).
+    for subj, pkeys in sorted(existing_state.partial_keys.items()):
+        if subj not in existing_subjects and pkeys:
+            partial_subjects_get[subj] = [presign("get_object", k) for k in pkeys]
 
     if mode in (WorkerMode.EXTRACT, WorkerMode.BOTH):
         for sname in shard_names:

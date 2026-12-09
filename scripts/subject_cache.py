@@ -433,50 +433,76 @@ def cmd_pull_subject(args: argparse.Namespace) -> None:
 
 
 def cmd_pull_partial(args: argparse.Namespace) -> None:
-    """Pre-warm cached cross-subject deps and any `partial/` snapshots for a subject."""
+    """Pre-warm cached/partial cross-subject deps and `partial/` snapshots for a subject."""
     manifest = load_manifest(args.manifest)
     lib_root = args.lean_dir / ".lake" / "build" / "lib" / "lean"
+    marker_dir = args.lean_dir / ".lake" / "tmp" / "pulled-cache"
+    marker_dir.mkdir(parents=True, exist_ok=True)
     restored = 0
 
-    # 1. Pull already-cached external OAI.<DepSubject> closures imported by `subject`.
+    # 1. Pull already-cached or partial external OAI.<DepSubject> deps imported by `subject`
+    #    whenever at least one needed transitive module from `dep` is still missing on disk.
     cached_subjects = set(manifest.get("already_cached_subjects") or [])
     subjects_get = manifest.get("subjects_get") or {}
-    if cached_subjects and subjects_get:
+    partial_map = manifest.get("partial_subjects_get") or {}
+    if cached_subjects or partial_map:
         try:
             closure = subject_closure_modules(args.lean_dir, args.subject)
         except FileNotFoundError:
             closure = []
-        ext_subjects = sorted(
-            {
-                parts[1]
-                for mod in closure
-                if len(parts := mod.split(".")) >= 2
-                and parts[0] == "OAI"
-                and parts[1] != args.subject
-                and parts[1] in cached_subjects
-                and parts[1] in subjects_get
-            }
-        )
-        for dep in ext_subjects:
-            dep_dir = lib_root / "OAI" / dep
-            if dep_dir.is_dir() and any(dep_dir.rglob("*.olean")):
+        ext_by_subj: dict[str, list[str]] = {}
+        for mod in closure:
+            parts = mod.split(".")
+            if len(parts) >= 2 and parts[0] == "OAI" and parts[1] != args.subject:
+                ext_by_subj.setdefault(parts[1], []).append(mod)
+        for dep, dep_mods in sorted(ext_by_subj.items()):
+            missing_dep = any(
+                not (lib_root / Path(*m.split(".")).with_suffix(".olean")).is_file()
+                for m in dep_mods
+            )
+            if not missing_dep:
                 continue
-            rc = _pull_subject_from_manifest(manifest, args.lean_dir, dep)
-            if rc == 0:
-                restored += 1
+            dep_marker = marker_dir / f"dep-{dep}.done"
+            if dep_marker.is_file():
+                continue
+            if dep in cached_subjects and dep in subjects_get:
+                rc = _pull_subject_from_manifest(manifest, args.lean_dir, dep)
+                if rc == 0:
+                    dep_marker.touch()
+                    restored += 1
+            elif dep in partial_map:
+                dep_urls = partial_map[dep]
+                dep_hit = False
+                for idx, url in enumerate(dep_urls, start=1):
+                    if curl_get_to_tar(url, lib_root, lean_dir_fallback=args.lean_dir):
+                        restored += 1
+                        dep_hit = True
+                        print(
+                            f"[subject_cache] Pre-warmed partial dep {dep} "
+                            f"({idx}/{len(dep_urls)})",
+                            flush=True,
+                        )
+                if dep_hit:
+                    dep_marker.touch()
 
     # 2. Pull any `partial/` snapshots for `subject` itself (extracted last so own
     #    artifacts take precedence).
-    partial_urls = (manifest.get("partial_subjects_get") or {}).get(args.subject) or []
-    for idx, url in enumerate(partial_urls, start=1):
-        hit = curl_get_to_tar(url, lib_root, lean_dir_fallback=args.lean_dir)
-        if hit:
-            restored += 1
-            print(
-                f"[subject_cache] Pre-warmed partial {args.subject} "
-                f"({idx}/{len(partial_urls)})",
-                flush=True,
-            )
+    own_marker = marker_dir / f"dep-{args.subject}.done"
+    partial_urls = partial_map.get(args.subject) or []
+    if partial_urls and not own_marker.is_file():
+        own_hit = False
+        for idx, url in enumerate(partial_urls, start=1):
+            hit = curl_get_to_tar(url, lib_root, lean_dir_fallback=args.lean_dir)
+            if hit:
+                restored += 1
+                own_hit = True
+                print(
+                    f"[subject_cache] Pre-warmed partial {args.subject} "
+                    f"({idx}/{len(partial_urls)})",
+                    flush=True,
+                )
+        if own_hit:
+            own_marker.touch()
 
     if restored == 0:
         sys.exit(3)

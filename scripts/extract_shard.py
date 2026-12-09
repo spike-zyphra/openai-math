@@ -25,9 +25,14 @@ import os
 import platform
 import signal
 import subprocess
+import sys
 import time
+from collections import deque
 from pathlib import Path
 from typing import TYPE_CHECKING
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from subject_cache import direct_oai_imports, module_to_lean_path
 
 if TYPE_CHECKING:
     from maxtac.project import LeanProject
@@ -122,6 +127,26 @@ def _default_build_jobs() -> int:
     return cpu_cap
 
 
+def _missing_closure_modules(lean_dir: Path, modules: list[str]) -> list[str]:
+    """Return all missing `.olean` modules in `modules` and their transitive `OAI.*` imports."""
+    seen: set[str] = set()
+    queue: deque[str] = deque()
+    for mod in modules:
+        if mod not in seen:
+            seen.add(mod)
+            queue.append(mod)
+    while queue:
+        mod = queue.popleft()
+        src = module_to_lean_path(lean_dir, mod)
+        if not src.is_file():
+            continue
+        for dep in direct_oai_imports(src):
+            if dep not in seen:
+                seen.add(dep)
+                queue.append(dep)
+    return [m for m in sorted(seen) if not module_olean_path(lean_dir, m).exists()]
+
+
 def build_modules(
     lean_dir: Path,
     modules: list[str],
@@ -131,12 +156,13 @@ def build_modules(
 ) -> dict[str, str]:
     """Compile shard modules in parallel batches with binary-split fallback.
 
-    Skips modules whose `.olean` already exists on disk (e.g. from a procedural
-    cache). Bounds each single-module build to `build_timeout` seconds (0
-    disables) so one runaway Lean elaboration cannot stall a worker forever.
-    Returns `{module: stderr}` for any modules that fail to build.
+    Checks both the shard's own modules and their transitive `OAI.*` imports so
+    a partial cache cannot leave missing cross-subject `.olean` dependencies.
+    Bounds each single-module build to `build_timeout` seconds (0 disables) so
+    one runaway Lean elaboration cannot stall a worker forever. Returns
+    `{module: stderr}` for any modules that fail to build.
     """
-    missing = [m for m in modules if not module_olean_path(lean_dir, m).exists()]
+    missing = _missing_closure_modules(lean_dir, modules)
     if not missing:
         return {}
     env = dict(os.environ)
@@ -380,6 +406,18 @@ async def extract_all(
                     fail_count += 1
 
         num_workers = min(concurrency, len(pending)) if pending else 0
+        if num_workers > 1:
+            # Warm Lake's package configuration lock once before parallel REPL
+            # startups so concurrent workers do not race for an exclusive lock.
+            warm = await asyncio.create_subprocess_exec(
+                "lake",
+                "env",
+                "true",
+                cwd=lean_dir,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            await warm.wait()
         await asyncio.gather(*(worker() for _ in range(num_workers)))
 
     elapsed = time.monotonic() - t0
