@@ -25,6 +25,7 @@ import os
 import re
 import sys
 import urllib.request
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
@@ -38,6 +39,8 @@ from list_shards import _shard_subject, assign_worker_shards
 
 B2_AUTHORIZE_URL = "https://api.backblazeb2.com/b2api/v3/b2_authorize_account"
 MAX_SIGV4_TTL_SEC = 7 * 24 * 3600 - 60  # S3 SigV4 hard max is 7 days
+MAX_SUBJECT_PARTS = 4  # Up to 4 * ~4.5 GiB (~18 GiB) per subject archive
+_PART_KEY_RE = re.compile(r"\.part([0-9]+)\.tar\.zst$")
 
 
 class WorkerMode(StrEnum):
@@ -60,8 +63,18 @@ class PresignedManifest(BaseModel):
     already_extracted_shards: list[str] = Field(default_factory=list)
     subjects_put: dict[str, str] = Field(default_factory=dict)
     subjects_get: dict[str, str] = Field(default_factory=dict)
+    subjects_parts_put: dict[str, list[str]] = Field(default_factory=dict)
+    subjects_parts_get: dict[str, list[str]] = Field(default_factory=dict)
+    partial_subjects_get: dict[str, list[str]] = Field(default_factory=dict)
     shards_put: dict[str, str] = Field(default_factory=dict)
     shards_get: dict[str, str] = Field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ExistingB2State:
+    subjects: set[str] = field(default_factory=set)
+    shards: set[str] = field(default_factory=set)
+    partial_keys: dict[str, list[str]] = field(default_factory=dict)
 
 
 def parse_b2_credentials(raw: str | None = None) -> tuple[str, str]:
@@ -124,6 +137,19 @@ def subject_key(prefix: str, subject: str) -> str:
     return f"lean-cache/{prefix}/subjects/{subject}.tar.zst"
 
 
+def subject_part_key(prefix: str, subject: str, part_idx: int) -> str:
+    return f"lean-cache/{prefix}/subjects/{subject}.part{part_idx}.tar.zst"
+
+
+def is_subject_marker_key(key: str) -> bool:
+    """Return True for canonical `<Subject>.tar.zst` keys (excluding `.partN.tar.zst`)."""
+    return key.endswith(".tar.zst") and not _PART_KEY_RE.search(key)
+
+
+def partial_subject_prefix(prefix: str) -> str:
+    return f"lean-cache/{prefix}/partial/"
+
+
 def shard_key(prefix: str, shard_name: str) -> str:
     return f"lean-extract/{prefix}/shards/{shard_name}.tar.zst"
 
@@ -141,6 +167,27 @@ def load_resolved_shards(shards_index: Path) -> list[Path]:
     return [p if p.exists() else shards_index.parent / p.name for p in raw_paths]
 
 
+def _group_partial_keys(
+    keys: set[str], prefix: str, valid_subjects: set[str]
+) -> dict[str, list[str]]:
+    base = partial_subject_prefix(prefix)
+    grouped: dict[str, list[tuple[int, str]]] = {}
+    for key in keys:
+        if not key.startswith(base) or not key.endswith(".tar.zst"):
+            continue
+        name = key.removeprefix(base)
+        part_match = _PART_KEY_RE.search(name)
+        if part_match:
+            subj = name[: part_match.start()]
+            order = int(part_match.group(1))
+        else:
+            subj = name.removesuffix(".tar.zst")
+            order = 0
+        if subj in valid_subjects:
+            grouped.setdefault(subj, []).append((order, key))
+    return {subj: [k for _, k in sorted(items)] for subj, items in grouped.items()}
+
+
 def fetch_existing_state(
     s3,
     *,
@@ -148,17 +195,23 @@ def fetch_existing_state(
     prefix: str,
     all_shards: list[Path],
     mode: WorkerMode,
-) -> tuple[set[str], set[str]]:
+) -> ExistingB2State:
     all_subjects = {_shard_subject(p) for p in all_shards}
     subj_keys = list_prefix_keys(s3, bucket, f"lean-cache/{prefix}/subjects/")
     existing_subjects = {s for s in all_subjects if subject_key(prefix, s) in subj_keys}
+    partial_raw = list_prefix_keys(s3, bucket, partial_subject_prefix(prefix))
+    partial_keys = _group_partial_keys(partial_raw, prefix, all_subjects)
     existing_shards: set[str] = set()
     if mode in (WorkerMode.EXTRACT, WorkerMode.BOTH):
         ext_keys = list_prefix_keys(s3, bucket, f"lean-extract/{prefix}/shards/")
         existing_shards = {
             p.stem for p in all_shards if shard_key(prefix, p.stem) in ext_keys
         }
-    return existing_subjects, existing_shards
+    return ExistingB2State(
+        subjects=existing_subjects,
+        shards=existing_shards,
+        partial_keys=partial_keys,
+    )
 
 
 def build_manifest(
@@ -172,7 +225,7 @@ def build_manifest(
     check_existing: bool = True,
     exclude_existing: bool = True,
     s3=None,
-    existing_state: tuple[set[str], set[str]] | None = None,
+    existing_state: ExistingB2State | None = None,
 ) -> PresignedManifest:
     if not (60 <= ttl_seconds <= MAX_SIGV4_TTL_SEC):
         raise ValueError(f"ttl_seconds must be in [60, {MAX_SIGV4_TTL_SEC}]")
@@ -185,14 +238,16 @@ def build_manifest(
     if s3 is None:
         s3 = default_s3_client()
 
-    if existing_state is not None:
-        existing_subjects, existing_shards = existing_state
-    elif check_existing:
-        existing_subjects, existing_shards = fetch_existing_state(
-            s3, bucket=bucket, prefix=prefix, all_shards=resolved, mode=mode
-        )
-    else:
-        existing_subjects, existing_shards = set(), set()
+    if existing_state is None:
+        if check_existing:
+            existing_state = fetch_existing_state(
+                s3, bucket=bucket, prefix=prefix, all_shards=resolved, mode=mode
+            )
+        else:
+            existing_state = ExistingB2State()
+
+    existing_subjects = existing_state.subjects
+    existing_shards = existing_state.shards
 
     # Exclude completed work before LPT bin-packing so remaining subjects/shards
     # balance evenly across all active workers.
@@ -226,15 +281,37 @@ def build_manifest(
 
     subjects_put: dict[str, str] = {}
     subjects_get: dict[str, str] = {}
+    subjects_parts_put: dict[str, list[str]] = {}
+    subjects_parts_get: dict[str, list[str]] = {}
+    partial_subjects_get: dict[str, list[str]] = {}
     shards_put: dict[str, str] = {}
     shards_get: dict[str, str] = {}
 
     if mode in (WorkerMode.BUILD, WorkerMode.BOTH):
         for subj in subjects:
             subjects_put[subj] = presign("put_object", subject_key(prefix, subj))
+            subjects_parts_put[subj] = [
+                presign("put_object", subject_part_key(prefix, subj, k))
+                for k in range(1, MAX_SUBJECT_PARTS + 1)
+            ]
+
+    # Read-only GET URLs for assigned subjects plus already-cached subjects (so
+    # uncached builds can pre-pull already-cached cross-subject OAI imports).
+    get_subjects = list(dict.fromkeys([*subjects, *sorted(existing_subjects)]))
+    for subj in get_subjects:
+        subjects_get[subj] = presign("get_object", subject_key(prefix, subj))
+        subjects_parts_get[subj] = [
+            presign("get_object", subject_part_key(prefix, subj, k))
+            for k in range(1, MAX_SUBJECT_PARTS + 1)
+        ]
+
+    for subj in subjects:
+        if subj not in existing_subjects:
+            pkeys = existing_state.partial_keys.get(subj) or []
+            if pkeys:
+                partial_subjects_get[subj] = [presign("get_object", k) for k in pkeys]
+
     if mode in (WorkerMode.EXTRACT, WorkerMode.BOTH):
-        for subj in subjects:
-            subjects_get[subj] = presign("get_object", subject_key(prefix, subj))
         for sname in shard_names:
             shards_put[sname] = presign("put_object", shard_key(prefix, sname))
             shards_get[sname] = presign("get_object", shard_key(prefix, sname))
@@ -255,6 +332,9 @@ def build_manifest(
         already_extracted_shards=sorted(existing_shards),
         subjects_put=subjects_put,
         subjects_get=subjects_get,
+        subjects_parts_put=subjects_parts_put,
+        subjects_parts_get=subjects_parts_get,
+        partial_subjects_get=partial_subjects_get,
         shards_put=shards_put,
         shards_get=shards_get,
     )
@@ -283,7 +363,7 @@ def build_all_manifests(
             s3, bucket=bucket, prefix=prefix, all_shards=resolved, mode=mode
         )
     else:
-        existing_state = (set(), set())
+        existing_state = ExistingB2State()
     return [
         build_manifest(
             bucket=bucket,

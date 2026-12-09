@@ -365,10 +365,23 @@ prepare_subject() {
     if (( rc == 0 )); then
       touch "$out_dir/.pulled-$subj"
       subject_skip_build=1
+      return
     elif (( rc == 2 || rc == 3 )); then
-      echo "[run_suite] Cache miss for $subj; falling back to local lake build."
+      echo "[run_suite] Cache miss for $subj; checking partial cache before local lake build."
     else
       echo "[run_suite] WARNING: pull-subject for $subj failed (rc=$rc); falling back to local lake build." >&2
+    fi
+  fi
+  if [[ -n "$presigned_manifest" ]] && [[ ! -f "$out_dir/.pulled-partial-$subj" ]]; then
+    local prc=0
+    "$helper_python" "$repo_root/scripts/subject_cache.py" pull-partial \
+      --lean-dir "$repo_root/lean" \
+      --subject "$subj" \
+      --manifest "$presigned_manifest" || prc=$?
+    if (( prc == 0 )); then
+      touch "$out_dir/.pulled-partial-$subj"
+    elif (( prc != 2 && prc != 3 )); then
+      echo "[run_suite] WARNING: pull-partial for $subj failed (rc=$prc); continuing with local lake build." >&2
     fi
   fi
 }
@@ -412,13 +425,25 @@ finish_subject() {
   fi
 
   # Extract-only workers pull self-contained subject tarballs, so pruning
-  # completed subject .oleans keeps disk bounded. Build workers keep .oleans so
-  # cross-subject imports stay available for subsequent subjects on the pod.
-  if [[ -n "$presigned_manifest" ]] && (( build_only == 0 )) && [[ "$manifest_mode" == "extract" ]]; then
-    "$helper_python" "$repo_root/scripts/subject_cache.py" prune-oleans \
-      --lean-dir "$repo_root/lean" \
-      --subject "$subj"
-    rm -f "$out_dir/.pulled-$subj"
+  # completed subject .oleans keeps disk bounded. In `both` mode, prune only
+  # once disk usage crosses 70% so cross-subject imports stay warm when room exists.
+  if [[ -n "$presigned_manifest" ]] && (( build_only == 0 )); then
+    local should_prune=0
+    if [[ "$manifest_mode" == "extract" ]]; then
+      should_prune=1
+    elif [[ "$manifest_mode" == "both" ]]; then
+      local use_pct
+      use_pct="$(df -P "$repo_root/lean" 2>/dev/null | awk 'NR==2 {gsub("%","",$5); print $5}' || echo 0)"
+      if (( use_pct >= 70 )); then
+        should_prune=1
+      fi
+    fi
+    if (( should_prune == 1 )); then
+      "$helper_python" "$repo_root/scripts/subject_cache.py" prune-oleans \
+        --lean-dir "$repo_root/lean" \
+        --subject "$subj"
+      rm -f "$out_dir/.pulled-$subj"
+    fi
   fi
 }
 

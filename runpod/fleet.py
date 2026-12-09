@@ -57,6 +57,7 @@ from presign_b2 import (
     WorkerMode,
     build_all_manifests,
     default_s3_client,
+    is_subject_marker_key,
     list_prefix_keys,
     load_resolved_shards,
     write_manifest_file,
@@ -639,7 +640,7 @@ def cmd_status(args: argparse.Namespace) -> None:
             ext_keys = list_prefix_keys(
                 s3, state.bucket, f"lean-extract/{state.prefix}/shards/"
             )
-            subj_count = sum(1 for k in subj_keys if k.endswith(".tar.zst"))
+            subj_count = sum(1 for k in subj_keys if is_subject_marker_key(k))
             ext_count = sum(1 for k in ext_keys if k.endswith(".tar.zst"))
             print(
                 f"B2 live: {subj_count} cached subjects, {ext_count} extracted shards"

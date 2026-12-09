@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import shutil
@@ -27,6 +28,8 @@ IMPORT_OAI_RE = re.compile(
 )
 IMPORT_ANY_RE = re.compile(r"^\s*(?:(?:public|private|meta)\s+)*import\b")
 MAX_SINGLE_PUT_BYTES = 5 * 1024**3 - 1024**2  # B2 S3 single-PUT ceiling (~5 GiB)
+TARGET_PART_BYTES = int(3.2 * 1024**3)  # Target compressed size per split part
+SUBJECT_PARTS_MARKER = ".oai-subject-parts.json"
 OLEAN_SUFFIXES = (
     ".olean",
     ".olean.hash",
@@ -146,17 +149,7 @@ def _tar_zstd_unpack(src_tar: Path, dest_dir: Path) -> None:
         )
 
 
-def pack_subject_tarball(
-    lean_dir: Path, subject: str, out_tar: Path
-) -> tuple[int, int]:
-    """Pack all compiled artifacts for `subject`'s transitive closure into `out_tar`."""
-    modules = subject_closure_modules(lean_dir, subject)
-    relpaths = collect_built_relpaths(lean_dir, modules)
-    if not relpaths:
-        raise RuntimeError(
-            f"No compiled .olean artifacts found for subject {subject} in {lean_dir}"
-        )
-    lib_root = lean_dir / ".lake" / "build" / "lib" / "lean"
+def _pack_relpaths(lib_root: Path, relpaths: list[str], out_tar: Path) -> None:
     out_tar.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(
         "w", dir=out_tar.parent, delete=False
@@ -170,7 +163,39 @@ def pack_subject_tarball(
         )
     finally:
         list_path.unlink(missing_ok=True)
-    return len(modules), len(relpaths)
+
+
+def _partition_relpaths(
+    lib_root: Path, relpaths: list[str], n_parts: int
+) -> list[list[str]]:
+    """Split `relpaths` into `n_parts` byte-balanced buckets (LPT)."""
+    sized = sorted(
+        ((p, (lib_root / p).stat().st_size) for p in relpaths),
+        key=lambda item: item[1],
+        reverse=True,
+    )
+    bins: list[list[str]] = [[] for _ in range(n_parts)]
+    loads = [0] * n_parts
+    for rel, sz in sized:
+        idx = min(range(n_parts), key=loads.__getitem__)
+        bins[idx].append(rel)
+        loads[idx] += sz
+    return [sorted(bucket) for bucket in bins if bucket]
+
+
+def pack_subject_tarball(
+    lean_dir: Path, subject: str, out_tar: Path
+) -> tuple[int, int, list[str]]:
+    """Pack all compiled artifacts for `subject`'s transitive closure into `out_tar`."""
+    modules = subject_closure_modules(lean_dir, subject)
+    relpaths = collect_built_relpaths(lean_dir, modules)
+    if not relpaths:
+        raise RuntimeError(
+            f"No compiled .olean artifacts found for subject {subject} in {lean_dir}"
+        )
+    lib_root = lean_dir / ".lake" / "build" / "lib" / "lean"
+    _pack_relpaths(lib_root, relpaths, out_tar)
+    return len(modules), len(relpaths), relpaths
 
 
 def curl_put(src: Path, put_url: str) -> None:
@@ -198,10 +223,40 @@ def curl_put(src: Path, put_url: str) -> None:
     )
 
 
-def curl_get_to_tar(get_url: str, dest_dir: Path) -> bool:
+def _first_tar_member(src_tar: Path) -> str:
+    """Return the first entry path inside a `.tar.zst` archive without extracting."""
+    zstd_proc = subprocess.Popen(
+        ["zstd", "-d", "-c", "-q", str(src_tar)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    assert zstd_proc.stdout is not None
+    tar_proc = subprocess.Popen(
+        ["tar", "-tf", "-"],
+        stdin=zstd_proc.stdout,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    zstd_proc.stdout.close()
+    assert tar_proc.stdout is not None
+    first = tar_proc.stdout.readline().strip()
+    tar_proc.stdout.close()
+    tar_proc.terminate()
+    zstd_proc.terminate()
+    tar_proc.wait()
+    zstd_proc.wait()
+    return first
+
+
+def curl_get_to_tar(
+    get_url: str, dest_dir: Path, *, lean_dir_fallback: Path | None = None
+) -> bool:
     """Download a `.tar.zst` via presigned GET and extract into `dest_dir`.
 
-    Returns False on HTTP 404 (cache miss), raises on other transport/tar errors.
+    When `lean_dir_fallback` is set and the archive's paths are anchored at
+    `.lake/...` (as in partial snapshots), extracts into `lean_dir_fallback`
+    instead of `dest_dir`. Returns False on HTTP 404 (cache miss).
     """
     dest_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(
@@ -236,7 +291,12 @@ def curl_get_to_tar(get_url: str, dest_dir: Path) -> bool:
                 f"Presigned GET failed (rc={proc.returncode}, http={code}): "
                 f"{proc.stderr.strip()[:300]}"
             )
-        _tar_zstd_unpack(tmp_path, dest_dir)
+        target = dest_dir
+        if lean_dir_fallback is not None:
+            first = _first_tar_member(tmp_path).removeprefix("./")
+            if first.startswith(".lake/"):
+                target = lean_dir_fallback
+        _tar_zstd_unpack(tmp_path, target)
         return True
     finally:
         tmp_path.unlink(missing_ok=True)
@@ -253,42 +313,173 @@ def cmd_push_subject(args: argparse.Namespace) -> None:
         raise SystemExit(
             f"No subjects_put presigned URL for '{args.subject}' in {args.manifest}"
         )
+    part_urls = (manifest.get("subjects_parts_put") or {}).get(args.subject) or []
+    lib_root = args.lean_dir / ".lake" / "build" / "lib" / "lean"
     tmp_parent = args.lean_dir / ".lake" / "tmp"
     tmp_parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="subject-cache-", dir=tmp_parent) as tmpdir:
-        tar_path = Path(tmpdir) / f"{args.subject}.tar.zst"
-        n_mods, n_files = pack_subject_tarball(args.lean_dir, args.subject, tar_path)
-        size_mb = tar_path.stat().st_size / (1024 * 1024)
+        tmp_path = Path(tmpdir)
+        tar_path = tmp_path / f"{args.subject}.tar.zst"
+        n_mods, n_files, relpaths = pack_subject_tarball(
+            args.lean_dir, args.subject, tar_path
+        )
+        size = tar_path.stat().st_size
+        size_mb = size / (1024 * 1024)
+        if size <= MAX_SINGLE_PUT_BYTES:
+            print(
+                f"[subject_cache] Packed {args.subject}: {n_mods} closure modules, "
+                f"{n_files} files ({size_mb:.1f} MiB) -> uploading...",
+                flush=True,
+            )
+            curl_put(tar_path, put_url)
+            print(f"[subject_cache] Uploaded {args.subject}.tar.zst", flush=True)
+            return
+
+        # Exceeds B2's 5 GiB single-PUT ceiling: split into byte-balanced parts
+        # and upload `<Subject>.tar.zst` last as an atomic completion marker.
+        tar_path.unlink(missing_ok=True)
+        n_parts = max(2, math.ceil(size / TARGET_PART_BYTES))
+        if n_parts > len(part_urls):
+            raise RuntimeError(
+                f"{args.subject} needs {n_parts} parts ({size_mb:.1f} MiB) but manifest "
+                f"only presigned {len(part_urls)} part PUT URLs."
+            )
+        buckets = _partition_relpaths(lib_root, relpaths, n_parts)
         print(
-            f"[subject_cache] Packed {args.subject}: {n_mods} closure modules, "
-            f"{n_files} files ({size_mb:.1f} MiB) -> uploading...",
+            f"[subject_cache] {args.subject} ({size_mb:.1f} MiB > 5 GiB ceiling): "
+            f"splitting into {len(buckets)} parts...",
             flush=True,
         )
-        curl_put(tar_path, put_url)
-        print(f"[subject_cache] Uploaded {args.subject}.tar.zst", flush=True)
+        for idx, bucket in enumerate(buckets, start=1):
+            part_tar = tmp_path / f"{args.subject}.part{idx}.tar.zst"
+            _pack_relpaths(lib_root, bucket, part_tar)
+            part_mb = part_tar.stat().st_size / (1024 * 1024)
+            print(
+                f"[subject_cache] Uploading {args.subject}.part{idx}.tar.zst "
+                f"({len(bucket)} files, {part_mb:.1f} MiB)...",
+                flush=True,
+            )
+            curl_put(part_tar, part_urls[idx - 1])
+            part_tar.unlink(missing_ok=True)
+
+        marker_dir = tmp_path / "marker"
+        marker_dir.mkdir(parents=True, exist_ok=True)
+        (marker_dir / SUBJECT_PARTS_MARKER).write_text(
+            json.dumps({"subject": args.subject, "parts": len(buckets)}) + "\n"
+        )
+        marker_tar = tmp_path / f"{args.subject}.tar.zst"
+        _tar_zstd_pack(
+            ["-cf", "-", "-C", str(marker_dir), SUBJECT_PARTS_MARKER],
+            marker_tar,
+        )
+        curl_put(marker_tar, put_url)
+        print(
+            f"[subject_cache] Uploaded {args.subject}.tar.zst marker ({len(buckets)} parts)",
+            flush=True,
+        )
+
+
+def _pull_subject_from_manifest(manifest: dict, lean_dir: Path, subject: str) -> int:
+    """Pull a full (single or multi-part) cached subject. Returns 0/2/3."""
+    get_url = (manifest.get("subjects_get") or {}).get(subject)
+    if not get_url:
+        return 2
+    lib_root = lean_dir / ".lake" / "build" / "lib" / "lean"
+    hit = curl_get_to_tar(get_url, lib_root)
+    if not hit:
+        return 3
+    marker = lib_root / SUBJECT_PARTS_MARKER
+    if marker.is_file():
+        meta = json.loads(marker.read_text())
+        marker.unlink(missing_ok=True)
+        if meta.get("subject") == subject:
+            n_parts = int(meta["parts"])
+            part_urls = (manifest.get("subjects_parts_get") or {}).get(subject) or []
+            if len(part_urls) < n_parts:
+                raise RuntimeError(
+                    f"{subject} requires {n_parts} parts but manifest has "
+                    f"{len(part_urls)} subjects_parts_get URLs."
+                )
+            for idx in range(n_parts):
+                part_hit = curl_get_to_tar(part_urls[idx], lib_root)
+                if not part_hit:
+                    raise RuntimeError(
+                        f"Missing {subject}.part{idx + 1}.tar.zst (HTTP 404)"
+                    )
+                print(
+                    f"[subject_cache] Restored {subject}.part{idx + 1}/{n_parts} -> {lib_root}",
+                    flush=True,
+                )
+            return 0
+    print(f"[subject_cache] Restored {subject}.tar.zst -> {lib_root}", flush=True)
+    return 0
 
 
 def cmd_pull_subject(args: argparse.Namespace) -> None:
     manifest = load_manifest(args.manifest)
-    get_url = (manifest.get("subjects_get") or {}).get(args.subject)
-    if not get_url:
+    rc = _pull_subject_from_manifest(manifest, args.lean_dir, args.subject)
+    if rc == 2:
         print(
             f"[subject_cache] No subjects_get URL for '{args.subject}'; cache miss.",
             file=sys.stderr,
         )
         sys.exit(2)
-    lib_root = args.lean_dir / ".lake" / "build" / "lib" / "lean"
-    hit = curl_get_to_tar(get_url, lib_root)
-    if not hit:
+    if rc == 3:
         print(
             f"[subject_cache] Cache miss (404) for {args.subject}.tar.zst",
             file=sys.stderr,
         )
         sys.exit(3)
-    print(
-        f"[subject_cache] Restored {args.subject}.tar.zst -> {lib_root}",
-        flush=True,
-    )
+
+
+def cmd_pull_partial(args: argparse.Namespace) -> None:
+    """Pre-warm cached cross-subject deps and any `partial/` snapshots for a subject."""
+    manifest = load_manifest(args.manifest)
+    lib_root = args.lean_dir / ".lake" / "build" / "lib" / "lean"
+    restored = 0
+
+    # 1. Pull already-cached external OAI.<DepSubject> closures imported by `subject`.
+    cached_subjects = set(manifest.get("already_cached_subjects") or [])
+    subjects_get = manifest.get("subjects_get") or {}
+    if cached_subjects and subjects_get:
+        try:
+            closure = subject_closure_modules(args.lean_dir, args.subject)
+        except FileNotFoundError:
+            closure = []
+        ext_subjects = sorted(
+            {
+                parts[1]
+                for mod in closure
+                if len(parts := mod.split(".")) >= 2
+                and parts[0] == "OAI"
+                and parts[1] != args.subject
+                and parts[1] in cached_subjects
+                and parts[1] in subjects_get
+            }
+        )
+        for dep in ext_subjects:
+            dep_dir = lib_root / "OAI" / dep
+            if dep_dir.is_dir() and any(dep_dir.rglob("*.olean")):
+                continue
+            rc = _pull_subject_from_manifest(manifest, args.lean_dir, dep)
+            if rc == 0:
+                restored += 1
+
+    # 2. Pull any `partial/` snapshots for `subject` itself (extracted last so own
+    #    artifacts take precedence).
+    partial_urls = (manifest.get("partial_subjects_get") or {}).get(args.subject) or []
+    for idx, url in enumerate(partial_urls, start=1):
+        hit = curl_get_to_tar(url, lib_root, lean_dir_fallback=args.lean_dir)
+        if hit:
+            restored += 1
+            print(
+                f"[subject_cache] Pre-warmed partial {args.subject} "
+                f"({idx}/{len(partial_urls)})",
+                flush=True,
+            )
+
+    if restored == 0:
+        sys.exit(3)
 
 
 def cmd_push_shard(args: argparse.Namespace) -> None:
@@ -390,6 +581,14 @@ def main() -> None:
     p_pull_s.add_argument("--subject", required=True)
     p_pull_s.add_argument("--manifest", type=Path, required=True)
 
+    p_pull_p = sub.add_parser(
+        "pull-partial",
+        help="Pre-warm cached cross-subject deps and any partial/ snapshots",
+    )
+    p_pull_p.add_argument("--lean-dir", type=Path, required=True)
+    p_pull_p.add_argument("--subject", required=True)
+    p_pull_p.add_argument("--manifest", type=Path, required=True)
+
     p_push_sh = sub.add_parser("push-shard", help="Pack & PUT <shard>.tar.zst")
     p_push_sh.add_argument("--shard-out", type=Path, required=True)
     p_push_sh.add_argument("--shard-name", required=True)
@@ -441,6 +640,7 @@ def main() -> None:
     handlers = {
         "push-subject": cmd_push_subject,
         "pull-subject": cmd_pull_subject,
+        "pull-partial": cmd_pull_partial,
         "push-shard": cmd_push_shard,
         "pull-shard": cmd_pull_shard,
         "is-cached": cmd_is_cached,
