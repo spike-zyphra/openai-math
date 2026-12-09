@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from subject_cache import direct_oai_imports, module_to_lean_path
+from subject_cache import direct_oai_imports, hydrate_c_stubs, module_to_lean_path
 
 if TYPE_CHECKING:
     from maxtac.project import LeanProject
@@ -165,6 +165,9 @@ def build_modules(
     missing = _missing_closure_modules(lean_dir, modules)
     if not missing:
         return {}
+    # Ensure cached OAI .olean/.trace pairs have .c + .c.hash stubs on disk so
+    # Lake replays them instead of recompiling upstream cached subjects.
+    hydrate_c_stubs(lean_dir)
     env = dict(os.environ)
     env.setdefault("GLIBC_TUNABLES", "glibc.malloc.mmap_max=0:glibc.malloc.arena_max=1")
     # Cap Lake's Lean task scheduler to container-safe parallelism (unsetting

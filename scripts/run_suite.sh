@@ -420,8 +420,12 @@ finish_subject() {
 
   local ir_dir="$repo_root/lean/.lake/build/ir/OAI/$subj"
   if [[ -d "$ir_dir" ]]; then
-    echo "[run_suite] Pruning .c and .setup.json IR for completed subject $subj"
-    find "$ir_dir" \( -name '*.c' -o -name '*.setup.json' -o -name '*.c.hash' \) -delete 2>/dev/null || true
+    echo "[run_suite] Pruning .setup.json and shrinking .c IR for completed subject $subj"
+    find "$ir_dir" -name '*.setup.json' -delete 2>/dev/null || true
+    # Keep 0-byte .c stubs + .c.hash intact so Lake continues replaying cached
+    # .oleans if later subjects import this subject.
+    "$helper_python" "$repo_root/scripts/subject_cache.py" hydrate-c-stubs \
+      --lean-dir "$repo_root/lean" --truncate-c || true
   fi
 
   # Extract-only workers pull self-contained subject tarballs, so pruning

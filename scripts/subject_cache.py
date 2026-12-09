@@ -379,6 +379,57 @@ def cmd_push_subject(args: argparse.Namespace) -> None:
         )
 
 
+def hydrate_c_stubs(lean_dir: Path, *, truncate_c: bool = False) -> int:
+    """Materialize 0-byte `.c` + `.c.hash` stubs from `.trace` files for OAI modules.
+
+    Lake validates that every output in `<Mod>.trace` (including `.c` + `.c.hash`)
+    exists on disk before replaying a cached `.olean`. Since B2 caches omit `.c`
+    IR (never compiled to native code during proof extraction), creating 0-byte
+    `.c` stubs with matching `.c.hash` and timestamps lets Lake replay all cached
+    `.olean`s with zero recompilation.
+    """
+    lib_root = lean_dir / ".lake" / "build" / "lib" / "lean"
+    ir_root = lean_dir / ".lake" / "build" / "ir"
+    oai_lib = lib_root / "OAI"
+    if not oai_lib.is_dir():
+        return 0
+    hydrated = 0
+    for trace_path in oai_lib.rglob("*.trace"):
+        rel_no_ext = trace_path.relative_to(lib_root).with_suffix("")
+        c_file = ir_root / f"{rel_no_ext}.c"
+        ch_file = ir_root / f"{rel_no_ext}.c.hash"
+        c_exists = c_file.is_file()
+        ch_exists = ch_file.is_file()
+        if c_exists and ch_exists and not (truncate_c and c_file.stat().st_size > 0):
+            continue
+        try:
+            data = json.loads(trace_path.read_text(errors="replace"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        outputs = data.get("outputs")
+        if not isinstance(outputs, dict):
+            continue
+        c_out = outputs.get("c")
+        if not isinstance(c_out, str) or not c_out.endswith(".c"):
+            continue
+        c_hash = c_out.removesuffix(".c")
+        try:
+            st = trace_path.stat()
+            c_file.parent.mkdir(parents=True, exist_ok=True)
+            if not c_exists or truncate_c:
+                c_file.write_bytes(b"")
+                os.utime(c_file, (st.st_atime, st.st_mtime))
+                ch_file.write_text(c_hash)
+                os.utime(ch_file, (st.st_atime, st.st_mtime))
+            elif not ch_exists:
+                ch_file.write_text(c_hash)
+                os.utime(ch_file, (st.st_atime, st.st_mtime))
+            hydrated += 1
+        except OSError:
+            continue
+    return hydrated
+
+
 def _pull_subject_from_manifest(manifest: dict, lean_dir: Path, subject: str) -> int:
     """Pull a full (single or multi-part) cached subject. Returns 0/2/3."""
     get_url = (manifest.get("subjects_get") or {}).get(subject)
@@ -410,7 +461,9 @@ def _pull_subject_from_manifest(manifest: dict, lean_dir: Path, subject: str) ->
                     f"[subject_cache] Restored {subject}.part{idx + 1}/{n_parts} -> {lib_root}",
                     flush=True,
                 )
+            hydrate_c_stubs(lean_dir)
             return 0
+    hydrate_c_stubs(lean_dir)
     print(f"[subject_cache] Restored {subject}.tar.zst -> {lib_root}", flush=True)
     return 0
 
@@ -506,6 +559,9 @@ def cmd_pull_partial(args: argparse.Namespace) -> None:
 
     if restored == 0:
         sys.exit(3)
+    n_stubs = hydrate_c_stubs(args.lean_dir)
+    if n_stubs:
+        print(f"[subject_cache] Hydrated {n_stubs} .c trace stubs", flush=True)
 
 
 def cmd_push_shard(args: argparse.Namespace) -> None:
@@ -593,6 +649,14 @@ def cmd_prune_oleans(args: argparse.Namespace) -> None:
         print(f"[subject_cache] Pruned .oleans for {args.subject}", flush=True)
 
 
+def cmd_hydrate_c_stubs(args: argparse.Namespace) -> None:
+    n = hydrate_c_stubs(args.lean_dir, truncate_c=args.truncate_c)
+    print(
+        f"[subject_cache] Hydrated {n} .c trace stubs (truncate_c={args.truncate_c})",
+        flush=True,
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -661,6 +725,17 @@ def main() -> None:
     p_pr.add_argument("--lean-dir", type=Path, required=True)
     p_pr.add_argument("--subject", required=True)
 
+    p_hc = sub.add_parser(
+        "hydrate-c-stubs",
+        help="Materialize 0-byte .c + .c.hash stubs from .trace files so Lake replays cached .oleans",
+    )
+    p_hc.add_argument("--lean-dir", type=Path, required=True)
+    p_hc.add_argument(
+        "--truncate-c",
+        action="store_true",
+        help="Also truncate non-empty .c IR files to 0 bytes while preserving .c.hash",
+    )
+
     args = parser.parse_args()
     os.environ.setdefault("PYTHONUNBUFFERED", "1")
     handlers = {
@@ -676,6 +751,7 @@ def main() -> None:
         "lake-deps-url": cmd_lake_deps_url,
         "worker-index": cmd_worker_index,
         "prune-oleans": cmd_prune_oleans,
+        "hydrate-c-stubs": cmd_hydrate_c_stubs,
     }
     handlers[args.cmd](args)
 
