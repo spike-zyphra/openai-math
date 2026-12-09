@@ -87,13 +87,32 @@ def _run_lake_build(
         return -1, f"Timed out after {int(timeout or 0)}s"
 
 
+def _cgroup_memory_gb() -> int | None:
+    """Return container cgroup v2 memory limit in GiB, if finite."""
+    try:
+        raw = Path("/sys/fs/cgroup/memory.max").read_text().strip()
+        if raw.isdigit():
+            return max(int(raw) // (1024**3), 1)
+    except OSError:
+        pass
+    return None
+
+
 def _default_build_jobs() -> int:
-    """Return container-safe Lake job count (avoids 192-core host fork storms)."""
+    """Return container-safe Lake job count bounded by cpuset and cgroup RAM."""
+    env_threads = os.environ.get("LEAN_NUM_THREADS", "").strip()
+    if env_threads.isdigit() and int(env_threads) > 0:
+        return int(env_threads)
     try:
         cpus = len(os.sched_getaffinity(0))
     except AttributeError:
         cpus = os.cpu_count() or 8
-    return min(cpus, 24) if cpus > 16 else max(cpus, 1)
+    cpu_cap = min(cpus, 24) if cpus > 16 else max(cpus, 1)
+    mem_gb = _cgroup_memory_gb()
+    if mem_gb is not None:
+        # Heavy Lean elaborations peak at ~8-11 GiB each; cap jobs to avoid cgroup thrash.
+        return max(min(cpu_cap, mem_gb // 8), 1)
+    return cpu_cap
 
 
 def build_modules(
