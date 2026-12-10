@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import heapq
 import json
 import logging
 import os
@@ -127,9 +128,16 @@ def _default_build_jobs() -> int:
     return cpu_cap
 
 
-def _missing_closure_modules(lean_dir: Path, modules: list[str]) -> list[str]:
-    """Return all missing `.olean` modules in `modules` and their transitive `OAI.*` imports."""
+def _missing_closure_graph(
+    lean_dir: Path, modules: list[str]
+) -> tuple[list[str], dict[str, set[str]], dict[str, list[str]]]:
+    """Return missing `.olean` closure in deterministic topological order (deps first).
+
+    Also returns `(direct_deps, reverse_deps)` restricted to the missing set so
+    failures at a root module can immediately prune all transitive dependents.
+    """
     seen: set[str] = set()
+    raw_deps: dict[str, set[str]] = {}
     queue: deque[str] = deque()
     for mod in modules:
         if mod not in seen:
@@ -138,13 +146,69 @@ def _missing_closure_modules(lean_dir: Path, modules: list[str]) -> list[str]:
     while queue:
         mod = queue.popleft()
         src = module_to_lean_path(lean_dir, mod)
-        if not src.is_file():
-            continue
-        for dep in direct_oai_imports(src):
-            if dep not in seen:
-                seen.add(dep)
-                queue.append(dep)
-    return [m for m in sorted(seen) if not module_olean_path(lean_dir, m).exists()]
+        deps: set[str] = set()
+        if src.is_file():
+            for dep in direct_oai_imports(src):
+                if dep != mod:
+                    deps.add(dep)
+                    if dep not in seen:
+                        seen.add(dep)
+                        queue.append(dep)
+        raw_deps[mod] = deps
+
+    missing_set = {m for m in seen if not module_olean_path(lean_dir, m).exists()}
+    direct_deps: dict[str, set[str]] = {}
+    reverse_deps: dict[str, list[str]] = {m: [] for m in missing_set}
+    in_deg: dict[str, int] = {}
+    for m in missing_set:
+        m_deps = raw_deps.get(m, set()) & missing_set
+        direct_deps[m] = m_deps
+        in_deg[m] = len(m_deps)
+        for dep in m_deps:
+            reverse_deps[dep].append(m)
+    for dependents in reverse_deps.values():
+        dependents.sort()
+
+    # Kahn's algorithm with min-heap for deterministic leaf-first order.
+    ready = [m for m, deg in in_deg.items() if deg == 0]
+    heapq.heapify(ready)
+    topo: list[str] = []
+    while ready:
+        cur = heapq.heappop(ready)
+        topo.append(cur)
+        for nxt in reverse_deps[cur]:
+            in_deg[nxt] -= 1
+            if in_deg[nxt] == 0:
+                heapq.heappush(ready, nxt)
+    if len(topo) < len(missing_set):
+        placed = set(topo)
+        topo.extend(sorted(missing_set - placed))
+    return topo, direct_deps, reverse_deps
+
+
+def _load_failed_build_cache(path: Path | None, lean_dir: Path) -> dict[str, str]:
+    if path is None or not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        str(mod): str(err)
+        for mod, err in raw.items()
+        if not module_olean_path(lean_dir, str(mod)).exists()
+    }
+
+
+def _save_failed_build_cache(path: Path | None, root_failures: dict[str, str]) -> None:
+    if path is None:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(root_failures, indent=2, sort_keys=True) + "\n")
+    tmp.replace(path)
 
 
 def build_modules(
@@ -153,16 +217,17 @@ def build_modules(
     batch_size: int,
     build_timeout: float = 600.0,
     build_jobs: int | None = None,
+    failed_cache_path: Path | None = None,
 ) -> dict[str, str]:
-    """Compile shard modules in parallel batches with binary-split fallback.
+    """Compile shard modules in topological batches with root-frontier isolation.
 
     Checks both the shard's own modules and their transitive `OAI.*` imports so
     a partial cache cannot leave missing cross-subject `.olean` dependencies.
-    Bounds each single-module build to `build_timeout` seconds (0 disables) so
-    one runaway Lean elaboration cannot stall a worker forever. Returns
-    `{module: stderr}` for any modules that fail to build.
+    Ordering dependencies before dependents and pruning transitive dependents
+    when a root module fails prevents binary-split fallback from repeatedly
+    re-running `lake build` on an unbuildable or timed-out upstream module.
     """
-    missing = _missing_closure_modules(lean_dir, modules)
+    missing, direct_deps, reverse_deps = _missing_closure_graph(lean_dir, modules)
     if not missing:
         return {}
     # Ensure cached OAI .olean/.trace pairs have .c + .c.hash stubs on disk so
@@ -174,16 +239,43 @@ def build_modules(
     # LEAN_NUM_THREADS on 192-core hosts lets Lake spawn 192 lean procs and thrash RAM).
     jobs = build_jobs if build_jobs and build_jobs > 0 else _default_build_jobs()
     env["LEAN_NUM_THREADS"] = str(jobs)
+
+    root_failures = _load_failed_build_cache(failed_cache_path, lean_dir)
     failed: dict[str, str] = {}
 
-    def _build_batch(batch: list[str]) -> None:
-        remaining = [m for m in batch if not module_olean_path(lean_dir, m).exists()]
+    def _mark_failed(root: str, reason: str, *, persist: bool = True) -> None:
+        if persist and root not in root_failures:
+            root_failures[root] = reason
+            _save_failed_build_cache(failed_cache_path, root_failures)
+        if root not in failed:
+            failed[root] = reason
+        q: deque[str] = deque([root])
+        while q:
+            bad = q.popleft()
+            for dependent in reverse_deps.get(bad, ()):
+                if dependent not in failed:
+                    failed[dependent] = f"upstream build failed ({bad}): {reason}"
+                    q.append(dependent)
+
+    # Seed any previously recorded root failures before invoking Lake.
+    missing_set = set(missing)
+    for mod, reason in list(root_failures.items()):
+        if mod in missing_set:
+            _mark_failed(mod, reason, persist=False)
+
+    def _build_batch(batch: list[str], *, cap_timeout: bool = False) -> None:
+        remaining = [
+            m
+            for m in batch
+            if m not in failed and not module_olean_path(lean_dir, m).exists()
+        ]
         if not remaining:
             return
         if build_timeout > 0:
-            batch_timeout: float | None = (
-                build_timeout if len(remaining) == 1 else max(build_timeout * 3, 1800.0)
-            )
+            if len(remaining) == 1 or cap_timeout:
+                batch_timeout: float | None = build_timeout
+            else:
+                batch_timeout = max(build_timeout * 3, 1800.0)
         else:
             batch_timeout = None
 
@@ -192,19 +284,47 @@ def build_modules(
             return
 
         still_missing = [
-            m for m in remaining if not module_olean_path(lean_dir, m).exists()
+            m
+            for m in remaining
+            if m not in failed and not module_olean_path(lean_dir, m).exists()
         ]
         if not still_missing:
             return
         if len(still_missing) == 1:
             if len(remaining) == 1:
-                failed[still_missing[0]] = err_msg
+                _mark_failed(still_missing[0], err_msg)
             else:
-                _build_batch(still_missing)
+                _build_batch(still_missing, cap_timeout=True)
             return
+
+        timed_out = rc == -1
+        still_set = set(still_missing)
+        # In a DAG, any build blocker in `still_missing` lies in its root frontier
+        # (modules with no unbuilt missing dependency inside `still_missing`).
+        # Isolating roots first prunes all transitive dependents in O(V+E) without
+        # ever re-invoking Lake on a failing upstream file.
+        roots = [
+            m for m in still_missing if not (direct_deps.get(m, set()) & still_set)
+        ]
+        if roots and len(roots) < len(still_missing):
+            if len(roots) == 1:
+                _build_batch(roots, cap_timeout=True)
+            else:
+                mid = len(roots) // 2
+                _build_batch(roots[:mid], cap_timeout=timed_out)
+                _build_batch(roots[mid:], cap_timeout=timed_out)
+            survivors = [
+                m
+                for m in still_missing
+                if m not in failed and not module_olean_path(lean_dir, m).exists()
+            ]
+            if survivors:
+                _build_batch(survivors, cap_timeout=timed_out)
+            return
+
         mid = len(still_missing) // 2
-        _build_batch(still_missing[:mid])
-        _build_batch(still_missing[mid:])
+        _build_batch(still_missing[:mid], cap_timeout=timed_out)
+        _build_batch(still_missing[mid:], cap_timeout=timed_out)
 
     for start in range(0, len(missing), batch_size):
         _build_batch(missing[start : start + batch_size])
@@ -483,6 +603,12 @@ def main() -> None:
         help="Optional per-process RLIMIT_AS ceiling in GiB on Linux (default: unlimited)",
     )
     parser.add_argument(
+        "--failed-build-cache",
+        type=Path,
+        default=None,
+        help="Optional JSON file persisting failed root build modules across shards",
+    )
+    parser.add_argument(
         "--limit", type=int, default=None, help="Extract only the first N files"
     )
     args = parser.parse_args()
@@ -508,6 +634,7 @@ def main() -> None:
             args.build_batch_size,
             build_timeout=args.build_timeout,
             build_jobs=args.build_jobs,
+            failed_cache_path=args.failed_build_cache,
         )
     if args.build_only:
         args.out.mkdir(parents=True, exist_ok=True)

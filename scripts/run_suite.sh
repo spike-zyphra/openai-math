@@ -520,6 +520,7 @@ for i in "${!assigned_shards[@]}"; do
     --concurrency "$concurrency" \
     --timeout "$timeout_sec" \
     --build-batch-size "$build_batch_size" \
+    --failed-build-cache "$out_dir/.failed-build-modules.json" \
     --resume \
     "${mode_flags[@]}" \
     $extra_args &
