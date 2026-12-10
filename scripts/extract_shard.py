@@ -24,9 +24,11 @@ import json
 import logging
 import os
 import platform
+import re
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from collections import deque
 from pathlib import Path
@@ -61,36 +63,192 @@ def module_olean_path(lean_dir: Path, module: str) -> Path:
     )
 
 
-def _run_lake_build(
-    lean_dir: Path, modules: list[str], env: dict[str, str], timeout: float | None
-) -> tuple[int, str]:
-    """Run `lake build` in its own process group so timeouts reap child `lean` procs."""
-    proc = subprocess.Popen(
-        ["lake", "build", *modules],
-        cwd=lean_dir,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
-    )
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+_LAKE_FAILED_BUILDING_RE = re.compile(r"✖\s+\[\d+/\d+\]\s+Building\s+([A-Za-z0-9_.]+)")
+_LAKE_ERROR_FILE_RE = re.compile(r"^error:\s+(.+?\.lean):\d+:\d+:", re.MULTILINE)
+
+
+def _lean_path_to_module(lean_dir: Path, raw_path: str) -> str | None:
+    """Map a `.lean` path under `lean_dir` (outside `.lake/`) to its module name."""
+    p = Path(raw_path)
+    if not p.is_absolute():
+        p = lean_dir / p
     try:
-        stdout, stderr = proc.communicate(timeout=timeout)
-        return proc.returncode, (stderr or stdout).strip()[-1000:]
-    except subprocess.TimeoutExpired:
+        rel = p.relative_to(lean_dir)
+    except ValueError:
         try:
-            os.killpg(proc.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
+            rel = p.resolve().relative_to(lean_dir.resolve())
+        except (OSError, ValueError):
+            return None
+    if not rel.parts or rel.parts[0].startswith(".") or rel.suffix != ".lean":
+        return None
+    return ".".join(rel.with_suffix("").parts)
+
+
+def _list_pgrp_lean_modules(pgid: int, lean_dir: Path) -> dict[int, str]:
+    """Return `{pid: module}` for `lean` workers in process group `pgid` (Linux `/proc`)."""
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return {}
+    active: dict[int, str] = {}
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError:
+        return {}
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
         try:
-            proc.communicate(timeout=5)
-        except subprocess.TimeoutExpired:
+            stat = (entry / "stat").read_text()
+            rparen = stat.rfind(")")
+            if rparen < 0:
+                continue
+            fields = stat[rparen + 2 :].split()
+            if len(fields) < 3 or int(fields[2]) != pgid:
+                continue
+            raw_cmd = (entry / "cmdline").read_bytes()
+        except (OSError, ValueError):
+            continue
+        if not raw_cmd:
+            continue
+        argv = [
+            arg.decode("utf-8", errors="replace")
+            for arg in raw_cmd.split(b"\x00")
+            if arg
+        ]
+        if not argv or Path(argv[0]).name != "lean":
+            continue
+        for arg in argv[1:]:
+            if not arg.startswith("-") and arg.endswith(".lean"):
+                mod = _lean_path_to_module(lean_dir, arg)
+                if mod:
+                    active[pid] = mod
+                break
+    return active
+
+
+def _parse_failed_lake_modules(output: str, lean_dir: Path) -> set[str]:
+    """Extract failing module names from combined Lake stdout/stderr."""
+    clean = _ANSI_RE.sub("", output)
+    failed: set[str] = set()
+    for match in _LAKE_FAILED_BUILDING_RE.finditer(clean):
+        failed.add(match.group(1).rstrip(":"))
+    for match in _LAKE_ERROR_FILE_RE.finditer(clean):
+        mod = _lean_path_to_module(lean_dir, match.group(1).strip())
+        if mod:
+            failed.add(mod)
+    return failed
+
+
+def _read_combined_output(stdout_f, stderr_f) -> str:
+    parts: list[str] = []
+    for fh in (stdout_f, stderr_f):
+        fh.seek(0)
+        text = fh.read().decode("utf-8", errors="replace").strip()
+        if text:
+            parts.append(text)
+    return "\n".join(parts)
+
+
+def _run_lake_build(
+    lean_dir: Path,
+    modules: list[str],
+    env: dict[str, str],
+    timeout: float | None,
+    module_timeout: float | None = None,
+    poll_interval: float = 2.0,
+) -> tuple[int, str, dict[str, str], set[str]]:
+    """Run `lake build` with per-`lean`-process timeout enforcement.
+
+    Kills individual hung `lean` workers that exceed `module_timeout` without
+    aborting healthy sibling workers, returning `(rc, tail_err, timed_out_mods,
+    parsed_failed_mods)` so `build_modules` prunes offending roots in O(1)
+    instead of binary-searching repeated batch timeouts.
+    """
+    with (
+        tempfile.TemporaryFile(mode="w+b") as stdout_f,
+        tempfile.TemporaryFile(mode="w+b") as stderr_f,
+    ):
+        proc = subprocess.Popen(
+            ["lake", "build", *modules],
+            cwd=lean_dir,
+            env=env,
+            stdout=stdout_f,
+            stderr=stderr_f,
+            start_new_session=True,
+        )
+        start = time.monotonic()
+        seen_pids: dict[int, float] = {}
+        killed_pids: set[int] = set()
+        timed_out_mods: dict[str, str] = {}
+        timed_out_batch = False
+
+        while True:
+            wait_sec = poll_interval
+            if timeout is not None and timeout > 0:
+                remaining_sec = timeout - (time.monotonic() - start)
+                if remaining_sec <= 0:
+                    timed_out_batch = True
+                    break
+                wait_sec = min(wait_sec, remaining_sec)
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait(timeout=max(wait_sec, 0.05))
+                break
+            except subprocess.TimeoutExpired:
+                pass
+
+            if module_timeout is not None and module_timeout > 0:
+                now = time.monotonic()
+                active = _list_pgrp_lean_modules(proc.pid, lean_dir)
+                for stale_pid in list(seen_pids):
+                    if stale_pid not in active:
+                        seen_pids.pop(stale_pid, None)
+                for pid, mod in active.items():
+                    if pid in killed_pids:
+                        continue
+                    first_seen = seen_pids.setdefault(pid, now)
+                    if now - first_seen >= module_timeout:
+                        try:
+                            os.kill(pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                        except PermissionError:
+                            continue
+                        killed_pids.add(pid)
+                        seen_pids.pop(pid, None)
+                        timed_out_mods.setdefault(
+                            mod, f"Timed out after {int(module_timeout)}s"
+                        )
+
+        if timed_out_batch:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
             except ProcessLookupError:
                 pass
-            proc.communicate()
-        return -1, f"Timed out after {int(timeout or 0)}s"
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait()
+            combined = _read_combined_output(stdout_f, stderr_f)
+            return (
+                -1,
+                f"Timed out after {int(timeout or 0)}s",
+                timed_out_mods,
+                _parse_failed_lake_modules(combined, lean_dir),
+            )
+
+        combined = _read_combined_output(stdout_f, stderr_f)
+        return (
+            proc.returncode,
+            combined[-1000:],
+            timed_out_mods,
+            _parse_failed_lake_modules(combined, lean_dir),
+        )
 
 
 def _available_memory_gb() -> int | None:
@@ -263,68 +421,104 @@ def build_modules(
         if mod in missing_set:
             _mark_failed(mod, reason, persist=False)
 
+    module_timeout = build_timeout if build_timeout > 0 else None
+    has_proc = Path("/proc").is_dir()
+
     def _build_batch(batch: list[str], *, cap_timeout: bool = False) -> None:
-        remaining = [
-            m
-            for m in batch
-            if m not in failed and not module_olean_path(lean_dir, m).exists()
-        ]
-        if not remaining:
-            return
-        if build_timeout > 0:
-            if len(remaining) == 1 or cap_timeout:
-                batch_timeout: float | None = build_timeout
-            else:
-                batch_timeout = max(build_timeout * 3, 1800.0)
-        else:
-            batch_timeout = None
-
-        rc, err_msg = _run_lake_build(lean_dir, remaining, env, batch_timeout)
-        if rc == 0:
-            return
-
-        still_missing = [
-            m
-            for m in remaining
-            if m not in failed and not module_olean_path(lean_dir, m).exists()
-        ]
-        if not still_missing:
-            return
-        if len(still_missing) == 1:
-            if len(remaining) == 1:
-                _mark_failed(still_missing[0], err_msg)
-            else:
-                _build_batch(still_missing, cap_timeout=True)
-            return
-
-        timed_out = rc == -1
-        still_set = set(still_missing)
-        # In a DAG, any build blocker in `still_missing` lies in its root frontier
-        # (modules with no unbuilt missing dependency inside `still_missing`).
-        # Isolating roots first prunes all transitive dependents in O(V+E) without
-        # ever re-invoking Lake on a failing upstream file.
-        roots = [
-            m for m in still_missing if not (direct_deps.get(m, set()) & still_set)
-        ]
-        if roots and len(roots) < len(still_missing):
-            if len(roots) == 1:
-                _build_batch(roots, cap_timeout=True)
-            else:
-                mid = len(roots) // 2
-                _build_batch(roots[:mid], cap_timeout=timed_out)
-                _build_batch(roots[mid:], cap_timeout=timed_out)
-            survivors = [
+        while True:
+            remaining = [
                 m
-                for m in still_missing
+                for m in batch
                 if m not in failed and not module_olean_path(lean_dir, m).exists()
             ]
-            if survivors:
-                _build_batch(survivors, cap_timeout=timed_out)
-            return
+            if not remaining:
+                return
+            if build_timeout > 0:
+                if len(remaining) == 1 or cap_timeout:
+                    batch_timeout: float | None = (
+                        build_timeout + 30.0 if has_proc else build_timeout
+                    )
+                else:
+                    batch_timeout = (
+                        max(build_timeout * 6, 3600.0)
+                        if has_proc
+                        else max(build_timeout * 3, 1800.0)
+                    )
+            else:
+                batch_timeout = None
 
-        mid = len(still_missing) // 2
-        _build_batch(still_missing[:mid], cap_timeout=timed_out)
-        _build_batch(still_missing[mid:], cap_timeout=timed_out)
+            rc, err_msg, timed_out_mods, parsed_failed = _run_lake_build(
+                lean_dir,
+                remaining,
+                env,
+                batch_timeout,
+                module_timeout=module_timeout,
+            )
+            if rc == 0:
+                return
+
+            for mod, reason in sorted(timed_out_mods.items()):
+                if mod not in failed and not module_olean_path(lean_dir, mod).exists():
+                    _mark_failed(mod, reason)
+
+            still_missing = [
+                m
+                for m in remaining
+                if m not in failed and not module_olean_path(lean_dir, m).exists()
+            ]
+            if not still_missing:
+                return
+
+            still_set = set(still_missing)
+            roots = [
+                m for m in still_missing if not (direct_deps.get(m, set()) & still_set)
+            ]
+            root_set = set(roots)
+            for mod in sorted(parsed_failed):
+                if mod in root_set and mod not in failed:
+                    _mark_failed(mod, err_msg or "lake build failed")
+
+            # Strict progress check: only re-run directly when at least one
+            # remaining module was identified and pruned above.
+            if any(m in failed for m in remaining):
+                batch = [
+                    m
+                    for m in still_missing
+                    if m not in failed and not module_olean_path(lean_dir, m).exists()
+                ]
+                cap_timeout = False
+                continue
+
+            if len(still_missing) == 1:
+                if len(remaining) == 1:
+                    _mark_failed(still_missing[0], err_msg)
+                else:
+                    _build_batch(still_missing, cap_timeout=True)
+                return
+
+            timed_out = rc == -1
+            # Fallback when neither per-lean watchdog nor Lake output identified
+            # a failing root: isolate roots in the DAG before splitting.
+            if roots and len(roots) < len(still_missing):
+                if len(roots) == 1:
+                    _build_batch(roots, cap_timeout=True)
+                else:
+                    mid = len(roots) // 2
+                    _build_batch(roots[:mid], cap_timeout=timed_out)
+                    _build_batch(roots[mid:], cap_timeout=timed_out)
+                survivors = [
+                    m
+                    for m in still_missing
+                    if m not in failed and not module_olean_path(lean_dir, m).exists()
+                ]
+                if survivors:
+                    _build_batch(survivors, cap_timeout=timed_out)
+                return
+
+            mid = len(still_missing) // 2
+            _build_batch(still_missing[:mid], cap_timeout=timed_out)
+            _build_batch(still_missing[mid:], cap_timeout=timed_out)
+            return
 
     for start in range(0, len(missing), batch_size):
         _build_batch(missing[start : start + batch_size])
