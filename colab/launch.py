@@ -12,6 +12,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 COLAB_DIR = Path(__file__).resolve().parent
@@ -131,6 +132,8 @@ def cmd_bootstrap(args: argparse.Namespace) -> None:
             f"chmod 600 {shlex.quote(remote_manifest)}"
         )
         run([*ssh_base(args.session, identity), upload_cmd], stdin_path=local_manifest)
+        # Allow Colab's single-session SSH proxy to release before opening the next tunnel.
+        time.sleep(3)
         flags.extend(["--manifest", remote_manifest])
     flag_str = f" {' '.join(shlex.quote(f) for f in flags)}" if flags else ""
     remote = f"{' '.join(env_parts)} bash -s --{flag_str}"
@@ -166,6 +169,7 @@ def cmd_run_suite(args: argparse.Namespace) -> None:
             f"chmod 600 {shlex.quote(remote_manifest)}"
         )
         run([*ssh_base(args.session, identity), upload_cmd], stdin_path=local_manifest)
+        time.sleep(3)
         suite_parts.extend(["--presigned-manifest", remote_manifest])
     if args.sync_dir:
         suite_parts.extend(["--sync-dir", args.sync_dir])
