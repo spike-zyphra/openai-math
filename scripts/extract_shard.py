@@ -458,8 +458,28 @@ def build_modules(
                 return
 
             for mod, reason in sorted(timed_out_mods.items()):
-                if mod not in failed and not module_olean_path(lean_dir, mod).exists():
-                    _mark_failed(mod, reason)
+                if mod in failed or module_olean_path(lean_dir, mod).exists():
+                    continue
+                if len(remaining) > 1:
+                    # Verify solo before permanently pruning dependents: cold page
+                    # cache or 4-way I/O contention can stall a fast `import Mathlib`
+                    # root past `module_timeout` in a full batch.
+                    solo_timeout = (
+                        build_timeout + 30.0
+                        if (build_timeout > 0 and has_proc)
+                        else (build_timeout if build_timeout > 0 else None)
+                    )
+                    s_rc, s_err, s_to, _ = _run_lake_build(
+                        lean_dir,
+                        [mod],
+                        env,
+                        solo_timeout,
+                        module_timeout=module_timeout,
+                    )
+                    if s_rc == 0 or module_olean_path(lean_dir, mod).exists():
+                        continue
+                    reason = s_to.get(mod) or s_err or reason
+                _mark_failed(mod, reason)
 
             still_missing = [
                 m
@@ -478,9 +498,11 @@ def build_modules(
                 if mod in root_set and mod not in failed:
                     _mark_failed(mod, err_msg or "lake build failed")
 
-            # Strict progress check: only re-run directly when at least one
-            # remaining module was identified and pruned above.
-            if any(m in failed for m in remaining):
+            # Strict progress check: re-run directly when at least one remaining
+            # module was either pruned above or built during solo verification.
+            if any(m in failed for m in remaining) or (
+                bool(timed_out_mods) and len(still_missing) < len(remaining)
+            ):
                 batch = [
                     m
                     for m in still_missing
